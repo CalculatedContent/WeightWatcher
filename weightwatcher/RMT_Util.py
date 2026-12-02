@@ -115,16 +115,16 @@ else:
     
     
     
+try:
+    import torch
+except ImportError:
+    torch = None
+
+
 def has_cuda():
-    try:
-        import torch
-        return torch.cuda.is_available()
-    except ImportError:
-        pass
-    return False
+    return torch is not None and torch.cuda.is_available()
 
 
-"""This method is over-written in tourch cuda is available"""
 torch_T_to_np = lambda T: T.to("cpu").float().numpy()
 
 # quick timing test on my mac, 16 eigenvalues
@@ -194,85 +194,123 @@ _smooth_W_numpy = _smooth_W_accurate
 
 
 
-# 
-try:
-    import torch
-    if torch.cuda.is_available() :
-        logger.info("Torch CUDA available, using torch_wrapper")
+_cuda_available = has_cuda()
+_tpu_device = None
+if not _cuda_available:
+    try:
+        import jax as _jax
+        _tpu_device = next(iter(_jax.local_devices(backend="tpu")), None)
+    except (ImportError, RuntimeError, OSError) as exc:
+        logger.debug("JAX TPU backend unavailable: %s", exc)
 
-        # float changed to half to save memory
-        torch_T_to_np = lambda T: T.to("cpu").half().numpy()
-        torch_T_to_np_32 = lambda T: T.to("cpu").float().numpy()
-        EPSILON = HALF_EPSILON
-        EVALS_THRESH = EVALS_HALF_THRESH
-        
-        logger.info(f"Using EPSILON = {EPSILON}")
-        logger.info(f"Using EVALS_THRESH = {EVALS_THRESH}")
+if _cuda_available:
+    logger.info("Torch CUDA available, using torch_wrapper")
 
-         
-        def torch_wrapper(M, f):
-            torch.cuda.empty_cache()
-            with torch.no_grad():
-                M_cuda = torch.Tensor(M).to("cuda")
-                rvals = f(M_cuda)
-            del M_cuda
-            return rvals          
-            
-        def _eig_full_fast(M):
-            L, V = torch_wrapper(M, lambda M: torch.linalg.eig(M))
-            return torch_T_to_np(L), torch_T_to_np(V)
-        def _svd_full_fast(M):
-            U, S, Vh = torch_wrapper(M, lambda M: torch.linalg.svd(M))
-            return torch_T_to_np(U), torch_T_to_np_32(S), torch_T_to_np(Vh)
-        def _svd_vals_fast(M):
-            S = torch_wrapper(M, lambda M: torch.linalg.svdvals(M))
-            return torch_T_to_np_32(S)
-        
-        def _svd_lowrank_fast(M, k):
-            torch.cuda.empty_cache()
-            with torch.no_grad():
-                M_cuda = torch.Tensor(M).to("cuda")
-                U, S, V = torch.svd_lowrank(M_cuda, q=k)
-            del M_cuda
-            return torch_T_to_np_32(U), torch_T_to_np_32(S), torch_T_to_np_32(V).T
-        
-        
-        def _svd_values_fast(M, k):
-            torch.cuda.empty_cache()
-            with torch.no_grad():
-                M_cuda = torch.Tensor(M).to("cuda")
-                _, S, _ = torch.svd_lowrank(M_cuda, q=k)
-            del M_cuda
-            return torch_T_to_np_32(S)
-        
-        def _smooth_W_fast(W, k):
-            torch.cuda.empty_cache()
-            with torch.no_grad():
-                resuit = _smooth_W_torch(W, k)
-            return resuit
-            
-    else:
-        msg_svd = "SciPy"
-        if has_mac_accelerate():
-            msg_svd = "NumPy"
+    # float changed to half to save memory
+    torch_T_to_np = lambda T: T.to("cpu").half().numpy()
+    torch_T_to_np_32 = lambda T: T.to("cpu").float().numpy()
+    EPSILON = HALF_EPSILON
+    EVALS_THRESH = EVALS_HALF_THRESH
 
-        logger.warning(f"PyTorch is available but CUDA is not. Defaulting to {msg_svd} for SVD")
-        raise ImportError()
-    
-except ImportError as e:
-    # if torch / cuda are not available, default to scipy
-    logger.warning(f"Import error {str(e)}, reetting to svd accurate methods")
+    logger.info(f"Using EPSILON = {EPSILON}")
+    logger.info(f"Using EVALS_THRESH = {EVALS_THRESH}")
 
+
+    def torch_wrapper(M, f):
+        torch.cuda.empty_cache()
+        with torch.no_grad():
+            M_cuda = torch.Tensor(M).to("cuda")
+            rvals = f(M_cuda)
+        del M_cuda
+        return rvals
+
+    def _eig_full_fast(M):
+        L, V = torch_wrapper(M, lambda M: torch.linalg.eig(M))
+        return torch_T_to_np(L), torch_T_to_np(V)
+    def _svd_full_fast(M):
+        U, S, Vh = torch_wrapper(M, lambda M: torch.linalg.svd(M))
+        return torch_T_to_np(U), torch_T_to_np_32(S), torch_T_to_np(Vh)
+    def _svd_vals_fast(M):
+        S = torch_wrapper(M, lambda M: torch.linalg.svdvals(M))
+        return torch_T_to_np_32(S)
+
+    def _svd_lowrank_fast(M, k):
+        torch.cuda.empty_cache()
+        with torch.no_grad():
+            M_cuda = torch.Tensor(M).to("cuda")
+            U, S, V = torch.svd_lowrank(M_cuda, q=k)
+        del M_cuda
+        return torch_T_to_np_32(U), torch_T_to_np_32(S), torch_T_to_np_32(V).T
+
+
+    def _svd_values_fast(M, k):
+        torch.cuda.empty_cache()
+        with torch.no_grad():
+            M_cuda = torch.Tensor(M).to("cuda")
+            _, S, _ = torch.svd_lowrank(M_cuda, q=k)
+        del M_cuda
+        return torch_T_to_np_32(S)
+
+    def _smooth_W_fast(W, k):
+        torch.cuda.empty_cache()
+        with torch.no_grad():
+            resuit = _smooth_W_torch(W, k)
+        return resuit
+
+elif _tpu_device is not None:
+    from operator import index as _index
+    import jax.numpy as _jnp
+
+    logger.info("Using JAX on %s for fast spectral solvers", _tpu_device)
+
+    def _to_tpu(M):
+        dtype = np.complex64 if np.iscomplexobj(M) else np.float32
+        return _jax.device_put(np.asarray(M, dtype=dtype), _tpu_device)
+
+    def _eig_full_fast(M):
+        M = np.asarray(M)
+        # WeightWatcher's Gram matrices are Hermitian. JAX TPU supports eigh.
+        if M.ndim >= 2 and np.array_equal(M, M.swapaxes(-1, -2).conj()):
+            return tuple(map(np.array, _jnp.linalg.eigh(_to_tpu(M), symmetrize_input=False)))
+        return _eig_full_accurate(M)
+
+    def _svd_full_fast(M):
+        return tuple(map(np.array, _jnp.linalg.svd(_to_tpu(M), full_matrices=True)))
+
+    def _svd_vals_fast(M):
+        return np.array(_jnp.linalg.svd(_to_tpu(M), full_matrices=False, compute_uv=False))
+
+    def _tpu_top_svd(M, k, compute_uv=True):
+        k = _index(k)
+        if not 0 <= k <= min(np.shape(M)[-2:]):
+            raise ValueError("k must be between zero and the smaller matrix dimension")
+        M = _to_tpu(M)
+        if k == 0:
+            # JAX requires a nonempty index range. Keep the zero-rank shapes.
+            S = M.real[..., :0, :0].reshape(M.shape[:-2] + (0,))
+            return (M[..., :, :0], S, M[..., :0, :]) if compute_uv else S
+        # TPU SVD numbers singular values in descending order.
+        return _jnp.linalg.svd(M, full_matrices=False,
+                               compute_uv=compute_uv, subset_by_index=(0, k))
+
+    def _svd_lowrank_fast(M, k):
+        return tuple(map(np.array, _tpu_top_svd(M, k)))
+
+    def _svd_values_fast(M, k):
+        return np.array(_tpu_top_svd(M, k, compute_uv=False))
+
+    def _smooth_W_fast(W, k):
+        U, S, Vh = _tpu_top_svd(W, k)
+        return np.array(_jnp.matmul(U * S, Vh, precision="highest"))
+
+else:
     _eig_full_fast = _eig_full_accurate
     _svd_full_fast = _svd_full_accurate
     _svd_vals_fast = _svd_vals_accurate
     _svd_lowrank_fast = _svd_lowrank_accurate
-    _svd_values_fast =  _svd_values_accurate
+    _svd_values_fast = _svd_values_accurate
     _smooth_W_fast = _smooth_W_accurate
-    
-    torch_T_to_np = lambda T: T.to("cpu").float().numpy()
 
-    
 
 def eig_full(W, method=ACCURATE_SVD):
     assert method.lower() in [ACCURATE_SVD, FAST_SVD], method 

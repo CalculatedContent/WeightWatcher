@@ -102,13 +102,13 @@ def has_mac_accelerate():
 
 
 if has_mac_accelerate():
-    logger.info("Using Numpy with MAC M1/2 Accelerate for SVD")
+    logger.debug("Using NumPy with macOS Accelerate for accurate spectral solvers")
     _eig_full_accurate = lambda W: np.linalg.eig(W)
     _svd_full_accurate = lambda W: np.linalg.svd(W, compute_uv=True)
     _svd_vals_accurate = lambda W: np.linalg.svd(W, compute_uv=False)
 
 else:
-    logger.info("Using Scipy for SVD")
+    logger.debug("Using SciPy for accurate spectral solvers")
     _eig_full_accurate = lambda W: sp.linalg.eig(W)
     _svd_full_accurate = lambda W: sp.linalg.svd(W, compute_uv=True)
     _svd_vals_accurate = lambda W: sp.linalg.svd(W, compute_uv=False)
@@ -201,7 +201,7 @@ if not _cuda_available:
         import jax as _jax
         _tpu_device = next(iter(_jax.local_devices(backend="tpu")), None)
     except (ImportError, RuntimeError, OSError) as exc:
-        logger.debug("JAX TPU backend unavailable: %s", exc)
+        logger.info("JAX TPU backend unavailable: %s", exc)
 
 if _cuda_available:
     logger.info("Torch CUDA available, using torch_wrapper")
@@ -304,6 +304,7 @@ elif _tpu_device is not None:
         return np.array(_jnp.matmul(U * S, Vh, precision="highest"))
 
 else:
+    logger.info("Using CPU for fast spectral solvers (no CUDA or local JAX TPU)")
     _eig_full_fast = _eig_full_accurate
     _svd_full_fast = _svd_full_accurate
     _svd_vals_fast = _svd_vals_accurate

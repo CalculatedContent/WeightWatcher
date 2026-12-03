@@ -121,6 +121,23 @@ trap_df = watcher.analyze_traps(layers=[3, 5], plot=True, savefig="trap_images")
 
 See the new usage guide: [Correlation Trap Workflow (`analyze_traps` + `remove_traps`)](./docs_trap_features.md)
 
+### ERGO-style mixture-of-experts checkpoints
+
+Pass `include_moe_experts=True` to discover expert projections in a safetensors directory. WeightWatcher exposes each matrix in a packed projection as a named dense layer, such as `layers.1.feed_forward.up_proj.expert_001`. Expert indices start at zero. Shared expert projections and the router matrix keep their checkpoint names.
+
+```python
+watcher = ww.WeightWatcher(model="/path/to/ergo-safetensors")
+layers = watcher.describe(include_moe_experts=True)
+details = watcher.analyze(
+    layers=["layers.1.feed_forward.up_proj.expert_001"],
+    include_moe_experts=True,
+    ERG=True,
+    randomize=True,
+)
+```
+
+The `layers` filter selects which expert slices to load for analysis.
+
 ## PEFT / LORA models  (experimental)
 To analyze an PEFT / LORA fine-tuned model, specify the peft option.
 

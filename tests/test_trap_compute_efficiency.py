@@ -58,6 +58,29 @@ def _workflow(monkeypatch):
     return model, watcher, counter
 
 
+@pytest.mark.parametrize(("n_comp", "shuffles"), [(99, 5), (100, 1)])
+def test_randomized_analysis_reuses_a_shuffle(monkeypatch, n_comp, shuffles):
+    model = torch.nn.Sequential(torch.nn.Linear(128, n_comp, bias=False))
+    watcher = ww.WeightWatcher(model=model)
+    spectra = []
+    svd_vals = wwcore.svd_vals
+
+    def record_svd(matrix, **kwargs):
+        values = svd_vals(matrix, **kwargs)
+        spectra.append(np.sort(values ** 2))
+        return values
+
+    monkeypatch.setattr(wwcore, "svd_vals", record_svd)
+    detail = watcher.analyze(randomize=True, ERG=True, svd_method="fast").iloc[0]
+    assert len(spectra) == 1 + shuffles
+    observed, reference = spectra[:2]
+    assert detail.max_rand_eval == pytest.approx(np.max(spectra[1:]))
+    assert detail.rand_distance == pytest.approx(rmt.jensen_shannon_distance(observed, reference), abs=1e-7)
+    assert detail.ww_softrank == pytest.approx(reference.max() / observed.max())
+    assert detail.ww_maxdist == pytest.approx(observed.max() - reference.max())
+    assert detail.num_traps == detail.rand_num_spikes
+
+
 def test_remove_traps_is_primary_public_ablation_api():
     assert hasattr(ww.WeightWatcher, "remove_traps")
     assert hasattr(ww.WeightWatcher, "randomize_model")

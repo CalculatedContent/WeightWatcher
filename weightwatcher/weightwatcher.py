@@ -3024,12 +3024,13 @@ class WeightWatcher:
     
         Wmats = ww_layer.Wmats
         n_comp = ww_layer.num_components
-        num_replicas = 1
-        # hack to improve random estimator if we don't have that many evals
+        # Keep one shuffle with the same number of eigenvalues as the observed ESD.
+        reference_evals = self.random_eigenvalues(Wmats, n_comp, 1, params)
+        rand_evals = reference_evals
         if n_comp < 100:
-            num_replicas = 5
-        
-        rand_evals = self.random_eigenvalues(Wmats, n_comp, num_replicas , params)
+            # The small-layer bulk fit pools five shuffles, including the reference.
+            extra_evals = self.random_eigenvalues(Wmats, n_comp, 4, params)
+            rand_evals = np.sort(np.concatenate((reference_evals, extra_evals)))
      
         ww_layer.rand_evals = rand_evals
         ww_layer.add_column("max_rand_eval", np.max(rand_evals))
@@ -3037,17 +3038,15 @@ class WeightWatcher:
         # measure distance between random and non-random esd
         #  https://medium.com/@sourcedexter/how-to-find-the-similarity-between-two-probability-distributions-using-python-a7546e90a08d
         evals = ww_layer.evals
-        if evals is not None and len(evals>0):
-            rand_evals = self.random_eigenvalues(Wmats, n_comp, 1 , params)
-
-            value = jensen_shannon_distance(evals, rand_evals)
+        if evals is not None and len(evals) > 0:
+            value = jensen_shannon_distance(evals, reference_evals)
             ww_layer.add_column("rand_distance", value)
             
             # should be very close to bulk_max / lambda_max
-            value = np.max(rand_evals)/np.max(evals)
+            value = np.max(reference_evals)/np.max(evals)
             ww_layer.add_column("ww_softrank", value)
 
-            value = np.max(evals)-np.max(rand_evals)
+            value = np.max(evals)-np.max(reference_evals)
             ww_layer.add_column("ww_maxdist", value)
 
         if params[PLOT]:

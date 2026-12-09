@@ -5358,7 +5358,8 @@ class WeightWatcher:
             title = "Log-Lin ESD for {}".format(layer_name) 
             plt.title(title)
             plt.axvline(x=np.log10(fit.xmin), color='red', label=r'$\lambda_{xmin}$')
-            plt.axvline(x=np.log10(fit.xmax), color='orange',  label=r'$\lambda_{xmax}$')
+            if fit.xmax is not None:
+                plt.axvline(x=np.log10(fit.xmax), color='orange',  label=r'$\lambda_{xmax}$')
             plt.legend()
             if savefig:
                 #plt.savefig("ww.layer{}.esd3.png".format(layer_id))

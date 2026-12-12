@@ -3154,7 +3154,8 @@ class WeightWatcher:
 
         ERG_gap = np.nan
         if ww_layer.has_column('num_pl_spikes'):
-            ERG_gap = detX_num - ww_layer.num_pl_spikes
+            if params[PL_PACKAGE] != SHARP_MP_POWERLAW_PACKAGE or ww_layer.num_pl_spikes >= 0:
+                ERG_gap = detX_num - ww_layer.num_pl_spikes
         ww_layer.add_column('ERG_gap', ERG_gap)
 
         detX_val_unrescaled = evals[detX_idx]
@@ -3220,12 +3221,19 @@ class WeightWatcher:
         
         fit_type =  params[FIT]
         pl_package = params[PL_PACKAGE]
+        fit_options = {}
+        sharp_mp_details = {}
+        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+            # A pooled or partial spectrum is not the ESD of a single matrix.
+            mats = ww_layer.Wmats
+            shape = np.shape(mats[0]) if isinstance(mats, list) and len(mats) == 1 else ()
+            fit_options.update(matrix_shape=shape, sharp_mp_details=sharp_mp_details)
 
         alpha, Lambda, xmin, xmax, D, sigma, num_pl_spikes, num_fingers, raw_alpha, status, warning = \
             self.fit_powerlaw(evals, xmin=xmin, xmax=xmax, plot=plot, layer_name=layer_name, layer_id=layer_id, \
                               plot_id=plot_id, sample=sample, sample_size=sample_size, savedir=savedir, savefig=savefig,  \
                               fix_fingers=fix_fingers, xmin_max=xmin_max, max_fingers=max_fingers, finger_thresh=finger_thresh, \
-                              fit_type=fit_type, pl_package=pl_package)
+                              fit_type=fit_type, pl_package=pl_package, **fit_options)
 
   
         
@@ -3235,6 +3243,8 @@ class WeightWatcher:
         ww_layer.add_column('D', D)
         ww_layer.add_column('sigma', sigma)
         ww_layer.add_column('num_pl_spikes', num_pl_spikes)
+        for key, value in sharp_mp_details.items():
+            ww_layer.add_column(key, value)
         #ww_layer.add_column('best_fit', best_fit) 
         #ww_layer.add_column('fit_entropy', fit_entropy) #-1 for PL, 
 
@@ -3555,8 +3565,11 @@ class WeightWatcher:
            Start layer id counter at 0 or 1
            Only can be reset for PyTorch models, used when the layer_id=0 is undesirable
            
-        powerlaw_package: 'ww' (default) | 'powerlaw'
-           Lets users reset the powerlaw package to the older version on pypi
+        pl_package: 'ww' (default) | 'powerlaw' | 'sharp_mp'
+           'sharp_mp' opts into the experimental joint MP/Pareto slope fit.
+           It requires one complete matrix ESD (at least 12 positive modes)
+           and estimates the tail onset and effective MP aspect ratio jointly.
+           The default MLE and the PyPI powerlaw backend are unchanged.
            
         xmax: None | -1 | -2 ... |  'force'
            If 'force', resets the powerlaw_package to 'powerlaw'
@@ -4950,7 +4963,7 @@ class WeightWatcher:
             valid = False
             
         pl_package = params[PL_PACKAGE]
-        if pl_package not in [POWERLAW_PACKAGE, WW_POWERLAW_PACKAGE]:
+        if pl_package not in [POWERLAW_PACKAGE, WW_POWERLAW_PACKAGE, SHARP_MP_POWERLAW_PACKAGE]:
             logger.fatal(f"Powerlaw Package not valid={pl_package}, default is {DEFAULT_POWERLAW_PACKAGE}")
             valid = False
             
@@ -4970,6 +4983,13 @@ class WeightWatcher:
                 logger.fatal(f"{PL_PACKAGE} only supports PowerLaw fits, but {FIT}={fit_type}")
                 valid = False
                 
+        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+            if (fit_type not in [PL, POWER_LAW] or xmax == XMAX_FORCE or
+                    fix_fingers or params.get(XMIN_MAX) is not None or
+                    params.get(INVERSE) or params.get(INTRA)):
+                logger.warning('sharp_mp supports automatic pure Pareto onset on a complete ESD; '
+                               'fixed/clipped cutoff, forced xmax, inverse and intra are unsupported')
+                valid = False
         #if ((xmax is None) or (xmax is False) or (xmax!=FORCE) or (isinstance(xmax, int))) and fix_fingers in [XMIN_PEAK, CLIP_XMAX]:
         #    logger.warning(f"{FIX_FINGERS} ignores xmax = {xmax}" )
         #    valid = True
@@ -5155,11 +5175,108 @@ class WeightWatcher:
         plt.show(); plt.clf()
         
 
+    def _fit_sharp_mp_powerlaw(self, evals, matrix_shape, xmax, plot, layer_name,
+                               plot_id, savedir, savefig, details):
+        """Adapt the experimental joint slope fit to the legacy fit tuple."""
+        from .WW_sharp_mp import fit_sharp_mp, mixture_density
+
+        if details is None:
+            details = {}
+        details.update({
+            "sharp_mp_converged": False, "sharp_mp_error": "",
+            "sharp_mp_candidate_alpha": np.nan, "sharp_mp_alpha_at_bound": False,
+            "sharp_mp_q": np.nan, "sharp_mp_bulk_mean": np.nan,
+            "sharp_mp_tail_weight": np.nan, "sharp_mp_tail_onset": np.nan,
+            "sharp_mp_bulk_ks": np.nan, "sharp_mp_cdf_rmse": np.nan,
+            "sharp_mp_slope_rmse": np.nan, "sharp_mp_score": np.nan,
+            "sharp_mp_overlap": np.nan, "sharp_mp_count_above_onset": -1,
+            "sharp_mp_posterior_k": -1, "sharp_mp_top_k": -1,
+            "sharp_mp_omitted_top": 0,
+        })
+
+        if xmax is None or xmax is False:
+            omit_top = 0
+        elif (isinstance(xmax, numbers.Integral) and not isinstance(xmax, bool)
+              and xmax != 0):
+            omit_top = abs(int(xmax))
+        else:
+            raise ValueError("sharp_mp xmax must be None or a nonzero integer")
+        details["sharp_mp_omitted_top"] = omit_top
+        failed = (-1, -1, -1, -1, -1, np.nan, -1, 0, -1, FAILED, "")
+        try:
+            if omit_top > len(evals) / 2:
+                raise ValueError("Cannot omit more than half the spectrum")
+            row = fit_sharp_mp(evals, matrix_shape, omit_top=omit_top)
+        except (ValueError, FloatingPointError, OverflowError) as err:
+            details["sharp_mp_error"] = str(err)
+            logger.warning("Sharp MP fit failed: %s", err)
+            return failed
+
+        details.update({
+            "sharp_mp_converged": row["converged"],
+            "sharp_mp_candidate_alpha": row["alpha"],
+            "sharp_mp_alpha_at_bound": row["alpha_at_bound"],
+            "sharp_mp_q": row["q"], "sharp_mp_bulk_mean": row["bulk_mean"],
+            "sharp_mp_tail_weight": row["tail_weight"],
+            "sharp_mp_tail_onset": row["tail_onset"],
+            "sharp_mp_bulk_ks": row["bulk_weighted_ks"],
+            "sharp_mp_cdf_rmse": row["cdf_rmse"],
+            "sharp_mp_slope_rmse": row["slope_rmse"],
+            "sharp_mp_score": row["score"], "sharp_mp_overlap": row["overlap"],
+            "sharp_mp_count_above_onset": row["count_above_onset"],
+            "sharp_mp_posterior_k": row["posterior_k"],
+            "sharp_mp_top_k": row["k"],
+        })
+
+        if not row["converged"] or not np.isfinite(row["tail_ks"]):
+            details["sharp_mp_error"] = ("Solver did not converge" if not row["converged"]
+                                         else "Insufficient posterior-selected tail modes")
+            logger.warning("Sharp MP fit failed: %s", details["sharp_mp_error"])
+            return failed
+
+        alpha = row["alpha"]
+        xmin = row["tail_onset"]
+        D = row["tail_ks"]
+        warning = ""
+        if alpha < OVER_TRAINED_THRESH:
+            warning = OVER_TRAINED
+        elif alpha > UNDER_TRAINED_THRESH:
+            warning = UNDER_TRAINED
+
+        if plot:
+            x = np.sort(np.asarray(evals, dtype=float))[::-1][omit_top:]
+            x = x[x > max(x[0], 1e-300) * 1e-12]
+            if len(x) > 1 and x[-1] < x[0]:
+                bins = np.geomspace(x[-1], x[0], min(100, len(x)) + 1)
+                grid = np.unique(np.r_[np.geomspace(x[-1], x[0], 512), xmin])
+                bulk, tail = mixture_density(grid, row)
+                plt.hist(x, bins=bins, density=True, alpha=.3, label="ESD")
+                for density, label in ((bulk, "MP bulk"), (tail, "Pareto component"),
+                                       (bulk + tail, "Joint fit")):
+                    mask = np.isfinite(density) & (density > 0)
+                    if np.any(mask):
+                        plt.plot(grid[mask], density[mask], label=label)
+                plt.axvline(xmin, color="red", linestyle="--", label="Fitted onset")
+                plt.xscale("log")
+                plt.yscale("log")
+                plt.title("Sharp MP: {} (alpha={:.3f})".format(layer_name, alpha))
+                plt.legend()
+                if savefig:
+                    save_fig(plt, "esd", plot_id, savedir)
+                plt.show()
+                plt.clf()
+
+        # No MLE standard error is reported for a slope estimate. The fitted
+        # onset and posterior-selected count are intentionally distinct.
+        return (alpha, -1, xmin, row["xmax"], D, np.nan, row["posterior_k"],
+                0, -1, SUCCESS, warning)
+
     def fit_powerlaw(self, evals, xmin=None, xmax=None, plot=True, layer_name="", layer_id=0, plot_id=0, \
                      sample=False, sample_size=None,  savedir=DEF_SAVE_DIR, savefig=True, \
                      thresh=EVALS_THRESH,\
                      fix_fingers=False, finger_thresh=DEFAULT_FINGER_THRESH, xmin_max=None, max_fingers=DEFAULT_MAX_FINGERS, \
-                     fit_type=POWER_LAW, pl_package=WW_POWERLAW_PACKAGE):
+                     fit_type=POWER_LAW, pl_package=WW_POWERLAW_PACKAGE,
+                     matrix_shape=None, sharp_mp_details=None):
         """Fit eigenvalues to powerlaw or truncated_power_law
         
             if xmin is 
@@ -5174,6 +5291,16 @@ class WeightWatcher:
                      
          """
          
+        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+            if matrix_shape is None:
+                raise ValueError('matrix_shape is required for sharp_mp')
+            if (fit_type not in [PL, POWER_LAW] or xmin not in (None, -1) or
+                    xmin_max is not None or fix_fingers or sample):
+                raise ValueError('sharp_mp requires automatic onset, no finger clipping or sampling')
+            return self._fit_sharp_mp_powerlaw(evals, matrix_shape, xmax, plot,
+                                              layer_name, plot_id, savedir, savefig,
+                                              sharp_mp_details)
+
         status = None
         
         # defaults for failed status

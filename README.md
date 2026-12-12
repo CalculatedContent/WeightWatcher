@@ -718,3 +718,41 @@ WeightWatcher has also been featured at local meetups and many popular podcasts
 [Calculation Consulting homepage](https://calculationconsulting.com)
 
 [Calculated Content Blog](https://calculatedcontent.com)
+
+
+### Experimental joint MP / power-law slope estimator
+
+The default power-law fit remains the WeightWatcher MLE. To select the
+experimental Sharp MP estimator instead:
+
+```python
+details = watcher.analyze(pl_package="sharp_mp")
+# Or omit the largest eigenvalue explicitly, as in some research runs:
+details = watcher.analyze(pl_package="sharp_mp", xmax=-1)
+```
+
+The new option uses the same joint survival-slope objective as the research
+benchmark (rg_optimizers commit 214f973dbe8a2e0b9d0c2cd7512dfccce3ef3d67).
+It fits MP mean, effective aspect ratio, mixture weight, Pareto onset and
+exponent jointly. It does not constrain alpha to 2. The fit runs on the
+eigenvalues already computed by WeightWatcher; CPU, CUDA and TorchTPU SVD
+dispatch are unchanged.
+
+For this option, `xmin` is the fitted Pareto onset and `num_pl_spikes`
+is the number of modes with posterior tail probability at least 0.5.
+`sharp_mp_count_above_onset` reports the distinct threshold count;
+`sharp_mp_top_k` is the contiguous leading posterior-selected prefix.
+These counts exclude explicitly omitted top modes. `D` is the conditional
+Pareto KS of the posterior-selected modes; it is not a calibrated p-value.
+`sigma` is NaN because the MLE standard-error formula does not apply.
+The output also reports MP-fit diagnostics, convergence and exponent-bound
+flags. The existing ERG calculation is unchanged.
+
+The experimental option requires a complete spectrum from one 2-D matrix
+and at least 12 positive modes. Pooled/partial ESDs, forced xmax, automatic
+finger clipping, fixed xmin, inverse and intra ESDs, and truncated-Pareto
+fits are not supported. An unresolved fit is reported as failed, without
+silently falling back to MLE. Plotting displays the fitted mixture rather
+than the MLE cutoff-sweep plots. For a direct ESD fit, use
+`watcher.fit_powerlaw(evals, pl_package="sharp_mp", matrix_shape=(M, N), plot=False)`.
+

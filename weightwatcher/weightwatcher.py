@@ -3112,60 +3112,58 @@ class WeightWatcher:
         return ww_layer
     
     
-        # Not used yet
     def apply_detX(self, ww_layer, params=None):
-        """Compute the detX constraint, and optionally plot """
-                    
-        if params is None: params = DEFAULT_PARAMS.copy()
-        
-        plot = params[PLOT]           
-        savefig = params[SAVEFIG]
-        savedir = params[SAVEDIR]
+        """Compute the ERG rank in the normalization of the selected PL fit."""
+        if params is None:
+            params = DEFAULT_PARAMS.copy()
 
-        evals = ww_layer.evals        
-        evals, Wscale = rescale_eigenvalues(evals)
-        detX_num, detX_idx = detX_constraint(evals, rescale=False)
-        detX_val = evals[detX_idx]
+        plot = params[PLOT]
+        if params.get(PL_PACKAGE) == SHARP_MP_POWERLAW_PACKAGE:
+            from .WW_sharp_mp import sharp_mp_erg
 
+            # The fit has already run. Use its onset, not the smallest
+            # posterior-selected eigenvalue or an independently fitted MLE.
+            onset = getattr(ww_layer, 'sharp_mp_tail_onset', getattr(ww_layer, 'xmin', np.nan))
+            values = sharp_mp_erg(
+                ww_layer.evals, getattr(ww_layer, 'alpha', np.nan),
+                onset, getattr(ww_layer, 'num_pl_spikes', -1),
+                omit_top=getattr(ww_layer, 'sharp_mp_omitted_top', 0))
+            if plot and np.isfinite(values['detX_num']):
+                log_scale = values['sharp_mp_erg_log_scale']
+                x = np.asarray(ww_layer.evals, dtype=np.float64)
+                log_evals = (np.log(x[x > x.max() * 1e-12]) - log_scale) / np.log(10.)
+                log_xmin = (np.log(onset) - log_scale) / np.log(10.)
+                log_cut = np.log10(values['detX_val_unrescaled'])
+            else:
+                plot = False
+        else:
+            evals, Wscale = rescale_eigenvalues(ww_layer.evals)
+            detX_num, detX_idx = detX_constraint(evals, rescale=False)
+            cutoff = evals[detX_idx]
+            original = un_rescale_eigenvalues(evals, Wscale)
+            gap = detX_num - ww_layer.num_pl_spikes if ww_layer.has_column('num_pl_spikes') else np.nan
+            values = dict(detX_num=detX_num, num_ERG_spikes=detX_num, ERG_gap=gap,
+                          detX_val=original[detX_idx], detX_val_unrescaled=cutoff)
+            if plot:
+                log_evals = np.log10(evals[evals > EVALS_THRESH])
+                log_cut = np.log10(cutoff)
+                log_xmin = np.log10(ww_layer.xmin * np.max(evals) / ww_layer.xmax) if ww_layer.xmin else None
 
         if plot:
-            name = ww_layer.name
-            # fix rescaling to plot xmin
-
-            layer_id = ww_layer.layer_id  # where is the layer_id
-            plot_id =  ww_layer.plot_id
-            plt.title(f"DetX constraint for {name}")
+            plt.title(f"DetX constraint for {ww_layer.name}")
             plt.xlabel("log10 eigenvalues (norm scaled)")
-            nz_evals = evals[evals > EVALS_THRESH]
-            plt.hist(np.log10(nz_evals), bins=100)
-            plt.axvline(np.log10(detX_val), color='purple', label=r"detX$=1$")
-            
-            if ww_layer.xmin:
-                xmin = ww_layer.xmin *  np.max(evals)/ww_layer.xmax
-                plt.axvline(np.log10(xmin), color='red', label=r"PL $\lambda_{min}$")
-                
+            plt.hist(log_evals, bins=100)
+            plt.axvline(log_cut, color='purple', label=r"detX$=1$")
+            if log_xmin is not None:
+                plt.axvline(log_xmin, color='red', label=r"PL $\lambda_{min}$")
             plt.legend()
-            if savefig:
-                save_fig(plt, "detX", plot_id, savedir)
-            plt.show(); plt.clf()
+            if params[SAVEFIG]:
+                save_fig(plt, "detX", ww_layer.plot_id, params[SAVEDIR])
+            plt.show()
+            plt.clf()
 
-        ww_layer.add_column('detX_num', detX_num)
-        ww_layer.add_column('num_ERG_spikes', detX_num)
-
-        ERG_gap = np.nan
-        if ww_layer.has_column('num_pl_spikes'):
-            if params[PL_PACKAGE] != SHARP_MP_POWERLAW_PACKAGE or ww_layer.num_pl_spikes >= 0:
-                ERG_gap = detX_num - ww_layer.num_pl_spikes
-        ww_layer.add_column('ERG_gap', ERG_gap)
-
-        detX_val_unrescaled = evals[detX_idx]
-
-        evals = un_rescale_eigenvalues(evals, Wscale)
-        detX_val = evals[detX_idx]
-
-        ww_layer.add_column('detX_val', detX_val)
-        ww_layer.add_column('detX_val_unrescaled', detX_val_unrescaled)
-
+        for key, value in values.items():
+            ww_layer.add_column(key, value)
         return ww_layer
     
     
@@ -3569,6 +3567,8 @@ class WeightWatcher:
            'sharp_mp' opts into the experimental joint MP/Pareto slope fit.
            It requires one complete matrix ESD (at least 12 positive modes)
            and estimates the tail onset and effective MP aspect ratio jointly.
+           With ERG=True or detX=True, sharp_mp uses the first downward
+           trace-log crossing at scale xmin * exp(1 / (alpha - 1)).
            The default MLE and the PyPI powerlaw backend are unchanged.
            
         xmax: None | -1 | -2 ... |  'force'

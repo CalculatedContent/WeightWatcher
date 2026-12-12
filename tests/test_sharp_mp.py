@@ -1,11 +1,13 @@
 """Regression tests for the opt-in joint MP/Pareto survival-slope fit."""
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 import torch
 
 from weightwatcher import WeightWatcher
-from weightwatcher.WW_sharp_mp import fit_sharp_mp, mp_table, selected_tail_ks
+from weightwatcher.RMT_Util import detX_constraint
+from weightwatcher.WW_sharp_mp import fit_sharp_mp, mp_table, selected_tail_ks, sharp_mp_erg
 
 
 def mixture_fixture(alpha=2.3, onset=.9):
@@ -18,6 +20,32 @@ def mixture_fixture(alpha=2.3, onset=.9):
 
 
 class SharpMPTest(unittest.TestCase):
+    def test_erg_first_negative_and_signed_gap(self):
+        # The closest trace to zero is at 5, but the first negative is at 6.
+        x = 8. * .5 ** np.arange(12)
+        for scale in (1e-100, 1., 1e100):
+            with self.subTest(scale=scale):
+                y = np.r_[0., x[::-1] * scale, 1e-14 * scale]
+                r = sharp_mp_erg(y, 2., 1.9 * scale / np.e, 3)
+                self.assertEqual(r["detX_num"], 6)
+                self.assertEqual(r["num_ERG_spikes"], 6)
+                self.assertEqual(r["ERG_gap"], 3)
+                self.assertAlmostEqual(r["detX_val"] / scale, .25)
+                self.assertAlmostEqual(r["detX_val_unrescaled"], .25 / 1.9)
+        self.assertEqual(sharp_mp_erg(x, 2., 1.9 / np.e, 8)["ERG_gap"], -2)
+        # An exact zero is still in the nonnegative prefix.
+        self.assertEqual(sharp_mp_erg([4., .25, .125], 3., np.exp(-.5), 2)["detX_num"], 3)
+
+    def test_erg_missing_crossing_or_failed_fit(self):
+        for alpha, onset, k in ((2., 10., 2), (2., .01, 2), (1., 1., 2),
+                                (np.nan, 1., 2), (2., 0., 2), (-1., -1., -1),
+                                (2., 1., 0)):
+            with self.subTest(alpha=alpha, onset=onset, k=k):
+                r = sharp_mp_erg([8., 6., 5., 4., 1e-14, 0.], alpha, onset, k)
+                for key in ("detX_num", "num_ERG_spikes", "ERG_gap",
+                            "detX_val", "detX_val_unrescaled"):
+                    self.assertTrue(np.isnan(r[key]), key)
+
     def test_overlap_and_free_exponent(self):
         for alpha in (1.6, 2.3, 3.5):
             with self.subTest(alpha=alpha):
@@ -87,7 +115,8 @@ class SharpMPTest(unittest.TestCase):
             WeightWatcher().fit_powerlaw(x, plot=False, pl_package="sharp_mp",
                                          matrix_shape=(64, 128), xmin=1.)
 
-    def test_analyze_opt_in_and_unchanged_default(self):
+    @staticmethod
+    def _model_fixture():
         x = mixture_fixture()
         model = torch.nn.Sequential(torch.nn.Linear(128, 64, bias=False, dtype=torch.float64))
         with torch.no_grad():
@@ -95,6 +124,10 @@ class SharpMPTest(unittest.TestCase):
             model[0].weight[:, :64].copy_(torch.diag(torch.from_numpy(np.sqrt(x))))
         watcher = WeightWatcher(model=model)
         defaults = dict(min_evals=12, plot=False, svd_method="accurate")
+        return x, watcher, defaults
+
+    def test_analyze_opt_in_and_unchanged_default(self):
+        _, watcher, defaults = self._model_fixture()
         legacy = watcher.analyze(**defaults)
         explicit = watcher.analyze(pl_package="ww", **defaults)
         for column in ("alpha", "xmin", "D", "num_pl_spikes"):
@@ -107,6 +140,59 @@ class SharpMPTest(unittest.TestCase):
         self.assertEqual(result.num_pl_spikes.iloc[0], result.sharp_mp_posterior_k.iloc[0])
         self.assertIn("ERG_gap", result.columns)
         self.assertTrue(np.isnan(result.sigma.iloc[0]))
+        self.assertNotIn("ERG_gap", watcher.analyze(pl_package="sharp_mp", **defaults))
+
+    def test_analyze_erg_and_detx_share_fitted_gauge(self):
+        x, watcher, defaults = self._model_fixture()
+        # Compare against an independent trace using the *fitted* onset.
+        for omit in (0, 1, 2):
+            with self.subTest(omit=omit):
+                opts = dict(defaults, pl_package="sharp_mp", xmax=-omit or None)
+                row = watcher.analyze(ERG=True, **opts).iloc[0]
+                alias = watcher.analyze(detX=True, **opts).iloc[0]
+                desc = np.sort(x)[::-1]
+                g = row.xmin * np.exp(1 / (row.alpha - 1))
+                trace = np.cumsum(np.log(desc / g))
+                rank = np.flatnonzero((trace[:-1] >= 0) & (trace[1:] < 0))[0] + 2
+                self.assertNotEqual(row.sharp_mp_count_above_onset, row.num_pl_spikes)
+                self.assertEqual(row.sharp_mp_erg_retained, row.num_pl_spikes + omit)
+                self.assertEqual(row.detX_num, rank)
+                self.assertEqual(row.num_ERG_spikes, rank)
+                self.assertEqual(row.ERG_gap, rank - row.num_pl_spikes - omit)
+                self.assertEqual(alias.ERG_gap, row.ERG_gap)
+                # Model extraction may round the input weights to float32.
+                np.testing.assert_allclose(row.detX_val, desc[rank - 1], rtol=1e-6)
+                self.assertAlmostEqual(row.detX_val_unrescaled, row.detX_val / g)
+
+    def test_erg_plot_uses_fitted_scale_with_leading_omission(self):
+        import matplotlib.pyplot as plt
+
+        _, watcher, defaults = self._model_fixture()
+        defaults.update(plot=True, savefig=False)
+        with patch.object(plt, "show"), patch.object(plt, "axvline", wraps=plt.axvline) as lines:
+            row = watcher.analyze(pl_package="sharp_mp", xmax=-1, ERG=True, **defaults).iloc[0]
+        # The final two lines mark the ERG cutoff and Pareto onset.
+        plotted = [call.args[0] for call in lines.call_args_list[-2:]]
+        scale = row.xmin * np.exp(1 / (row.alpha - 1))
+        np.testing.assert_allclose(plotted, np.log10([row.detX_val / scale, row.xmin / scale]))
+
+    def test_default_erg_keeps_frobenius_scale(self):
+        x, watcher, defaults = self._model_fixture()
+        old = watcher.analyze(ERG=True, **defaults).iloc[0]
+        rank, idx = detX_constraint(np.sort(x))
+        self.assertEqual(old.detX_num, rank)
+        self.assertEqual(old.ERG_gap, rank - old.num_pl_spikes)
+        np.testing.assert_allclose(old.detX_val, np.sort(x)[idx], rtol=1e-6)
+        self.assertNotIn("sharp_mp_erg_log_scale", old)
+
+    def test_failed_fit_has_no_erg_fallback(self):
+        _, watcher, defaults = self._model_fixture()
+        with torch.no_grad():
+            watcher.model[0].weight[8:].mul_(1e-10)
+        failed = watcher.analyze(pl_package="sharp_mp", ERG=True, **defaults).iloc[0]
+        self.assertEqual(failed.status, "failed")
+        self.assertTrue(np.isnan(failed.ERG_gap))
+        self.assertTrue(np.isnan(failed.num_ERG_spikes))
 
 
 if __name__ == "__main__":

@@ -746,7 +746,7 @@ These counts exclude explicitly omitted top modes. `D` is the conditional
 Pareto KS of the posterior-selected modes; it is not a calibrated p-value.
 `sigma` is NaN because the MLE standard-error formula does not apply.
 The output also reports MP-fit diagnostics, convergence and exponent-bound
-flags. The existing ERG calculation is unchanged.
+flags.
 
 The experimental option requires a complete spectrum from one 2-D matrix
 and at least 12 positive modes. Pooled/partial ESDs, forced xmax, automatic
@@ -755,4 +755,28 @@ fits are not supported. An unresolved fit is reported as failed, without
 silently falling back to MLE. Plotting displays the fitted mixture rather
 than the MLE cutoff-sweep plots. For a direct ESD fit, use
 `watcher.fit_powerlaw(evals, pl_package="sharp_mp", matrix_shape=(M, N), plot=False)`.
+
+#### ERG gap for the slope estimator
+
+```python
+details = watcher.analyze(pl_package="sharp_mp", ERG=True)
+print(details[["alpha", "xmin", "num_pl_spikes", "num_ERG_spikes", "ERG_gap"]])
+```
+
+With `ERG=True` or its alias `detX=True`, Sharp MP uses the fitted exponent
+and onset to set the scale $g = x_{\min}\exp(1/(\alpha-1))$. At $\alpha=2$
+this reduces to $e\,x_{\min}$. Other PL estimators keep the existing
+Frobenius normalization. Selecting the slope estimator alone leaves ERG off.
+
+For descending eigenvalues above $10^{-12}\lambda_{\max}$, WeightWatcher
+computes $T(r) = \sum_{i=1}^{r}(\log\lambda_i - \log g)$. The first
+rank $r\ge 2$ with $T(r-1)\ge 0$ and $T(r)<0$ gives `num_ERG_spikes`
+and `detX_num`. The signed `ERG_gap` equals this rank minus the retained
+count. A failed fit or missing crossing gives NaN for the rank, gap and cutoffs.
+
+The trace uses the full spectrum. With `xmax=-1`, for example, the fit
+excludes the largest mode and the retained count restores it. The column
+`sharp_mp_erg_retained` equals `num_pl_spikes + sharp_mp_omitted_top`.
+`sharp_mp_erg_log_scale` records $\log g$. The cutoff `detX_val` is in
+original eigenvalue units and `detX_val_unrescaled` is its value divided by $g$.
 

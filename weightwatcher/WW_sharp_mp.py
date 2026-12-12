@@ -254,6 +254,44 @@ def fit_sharp_mp(eigenvalues, matrix_shape, *, omit_top=0):
     return result
 
 
+def sharp_mp_erg(eigenvalues, alpha, onset, posterior_k, *, omit_top=0):
+    """Evaluate the fitted Pareto trace-log condition on the full spectrum.
+
+    The fitted scale is onset * exp(1 / (alpha - 1)) in eigenvalue units.
+    Restore leading modes excluded from the fit to the retained count, since
+    the trace also includes them. The onset count need not equal posterior_k.
+    """
+    result = dict(detX_num=np.nan, num_ERG_spikes=np.nan, ERG_gap=np.nan,
+                  detX_val=np.nan, detX_val_unrescaled=np.nan,
+                  sharp_mp_erg_log_scale=np.nan, sharp_mp_erg_retained=np.nan)
+    # Failed fits use negative sentinels. Never substitute a Frobenius result.
+    if (not np.isfinite(alpha) or alpha <= 1 or not np.isfinite(onset)
+            or onset <= 0 or not np.isfinite(posterior_k) or posterior_k <= 0):
+        return result
+    x = np.asarray(eigenvalues, dtype=np.float64)
+    if x.ndim != 1 or not x.size or not np.all(np.isfinite(x)) or np.any(x < 0):
+        return result
+    desc = np.sort(x[x > x.max() * 1e-12])[::-1]
+    retained = posterior_k + omit_top
+    if omit_top < 0 or retained > len(desc):
+        return result
+
+    log_scale = np.log(onset) + 1.0 / (alpha - 1.0)
+    result.update(sharp_mp_erg_log_scale=log_scale, sharp_mp_erg_retained=retained)
+    # Work in log space to avoid overflow in the scale or determinant.
+    log_ratios = np.log(desc) - log_scale
+    trace = np.cumsum(log_ratios)
+    # Roundoff at an exact zero must not advance the first negative rank.
+    trace[np.abs(trace) < 1e-9] = 0.0
+    hits = np.flatnonzero((trace[:-1] >= 0) & (trace[1:] < 0))
+    if hits.size:
+        rank = int(hits[0]) + 2  # first negative, never the empty prefix
+        result.update(detX_num=rank, num_ERG_spikes=rank, ERG_gap=rank - retained,
+                      detX_val=desc[rank - 1],
+                      detX_val_unrescaled=np.exp(log_ratios[rank - 1]))
+    return result
+
+
 def mixture_density(x, result):
     """Return the weighted MP and Pareto densities in original ESD units."""
     _, bulk = mp_values(x, result["q"], result["bulk_mean"])

@@ -4344,28 +4344,36 @@ class Test_VGG11_Alpha_w_PowerLawFit(Test_Base):
         #self.assertEqual(actual_best_fit, expected_best_fit)
 
     def test_truncated_power_law_fit(self):
-        """Test TPL fits:  note that the new toprch method reduces the accureacy of the test
-        """
-        
-        # need model here; somehow self.model it gets corrupted by SVD smoothing
-        #model = models.vgg11(pretrained=True)
-        model = models.vgg11(weights='VGG11_Weights.IMAGENET1K_V1')
+        """Check the VGG11 FC2 cutoff and both exponential-tail parameters."""
+        from scipy.integrate import quad
+        from scipy.optimize import root
 
-        self.watcher = ww.WeightWatcher(model=model, log_level=logging.WARNING)
-        
-        details= self.watcher.analyze(layers=[self.fc2_layer], fit=TPL, pl_package=POWERLAW_PACKAGE, xmax=XMAX_FORCE)
-        actual_alpha = details.alpha[0]
-        actual_Lambda = details.Lambda[0]
+        row = self.watcher.analyze(layers=[self.fc2_layer], fit=TPL,
+                                   pl_package=POWERLAW_PACKAGE, xmax=XMAX_FORCE).iloc[0]
+        self.assertEqual(row.status, "success")
+        # Several FC2 cutoffs have nearly identical KS distance. Check the
+        # optimum and solve the likelihood equations for the selected tail.
+        self.assertAlmostEqual(row.D, 0.03929, delta=5e-5)
+        weights = self.model.classifier[3].weight.detach().cpu().numpy()
+        spectrum = np.linalg.svd(weights.astype(float), compute_uv=False)**2
+        tail = spectrum[:int(row.num_pl_spikes)]
+        self.assertAlmostEqual(tail[-1], row.xmin, delta=1e-7)
 
-        self.assertTrue(actual_Lambda > -1) #Lambda must be set for TPL
+        # For f(x) proportional to x**(-alpha) exp(-Lambda*x), maximum
+        # likelihood matches the sample means of log(x) and x. powerlaw 1.5
+        # normalizes its continuous TPL density on [xmin, infinity).
+        def scores(params):
+            alpha, rate = params
+            def density(x):
+                return x**(-alpha) * np.exp(-rate * x)
+            mass = quad(density, row.xmin, np.inf)[0]
+            log_mean = quad(lambda x: np.log(x) * density(x), row.xmin, np.inf)[0] / mass
+            mean = quad(lambda x: x * density(x), row.xmin, np.inf)[0] / mass
+            return log_mean - np.log(tail).mean(), mean - tail.mean()
 
-        # these numbers have not been independently verified yet
-        expected_alpha = 2.1
-        delta = 0.1
-        self.assertAlmostEqual(actual_alpha,expected_alpha, None, '',  delta)
-        expected_Lambda =  0.017
-        delta = 0.001
-        self.assertAlmostEqual(actual_Lambda,expected_Lambda, None, '',  delta)
+        reference = root(scores, [2.1, 0.017])
+        self.assertTrue(reference.success, reference.message)
+        np.testing.assert_allclose([row.alpha, row.Lambda], reference.x, rtol=0., atol=2e-4)
         
         
     def test_extended_truncated_power_law_fit(self):

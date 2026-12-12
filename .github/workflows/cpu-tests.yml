@@ -1,43 +1,84 @@
-name: Retire superseded CPU checks
+name: WeightWatcher CPU tests
+
 on:
   push:
     branches: [feature/tpu-spectral-solvers]
-permissions:
-  actions: write
-jobs:
-  retire:
-    if: github.repository == 'CalculatedContent/WeightWatcher' && github.event.before == 'd023ad7cc5638cf1e667dd9669c6b3e8c3766bee'
-    runs-on: ubuntu-slim
-    timeout-minutes: 3
-    steps:
-      - name: Cancel the three earlier PR 403 runs
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -eu
-          python3 - <<'PY'
-          import json, os, urllib.request, urllib.error
-          url = "https://api.github.com/repos/CalculatedContent/WeightWatcher/actions/runs/"
-          headers = {"Authorization": "Bearer " + os.environ["GH_TOKEN"], "Accept": "application/vnd.github+json"}
-          def api(path, method="GET"):
-              req = urllib.request.Request(url + path, headers=headers, method=method)
-              return urllib.request.urlopen(req, timeout=20)
+  workflow_dispatch:
 
-          for number, sha in [
-              ("49019398942", "d68cba7b16001cb2cff46ee9d1003eb046a78c04"),
-              ("49024303843", "69d1d69c7148a390bf21155bcc506ce9515030bd"),
-              ("49036929069", "d023ad7cc5638cf1e667dd9669c6b3e8c3766bee"),
-          ]:
-              run = json.load(api(number))
-              if (run["head_sha"] != sha or run["workflow_id"] != 451473740 or
-                      run["head_branch"] != "feature/tpu-spectral-solvers"):
-                  raise RuntimeError("Unexpected run identity " + number)
-              if run["status"] == "completed":
-                  print(number, run["conclusion"])
-                  continue
-              try:
-                  print(number, api(number + "/cancel", "POST").status)
-              except urllib.error.HTTPError as err:
-                  if err.code != 409 or json.load(api(number))["status"] != "completed":
-                      raise
-          PY
+permissions:
+  contents: read
+
+concurrency:
+  group: weightwatcher-cpu-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VISIBLE_DEVICES: ""
+  MPLBACKEND: Agg
+  OMP_NUM_THREADS: "2"
+  OPENBLAS_NUM_THREADS: "2"
+  MKL_NUM_THREADS: "2"
+  TF_NUM_INTRAOP_THREADS: "2"
+  TF_NUM_INTEROP_THREADS: "1"
+  HF_HUB_DOWNLOAD_TIMEOUT: "120"
+  HF_HUB_ETAG_TIMEOUT: "30"
+
+jobs:
+  cpu:
+    name: CPU / ${{ matrix.suite }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: unit
+          # pytest does not discover tests/test.py by default. Use separate
+          # runners because the legacy fixtures share temporary directories.
+          - suite: vgg11
+            select: Test_VGG11_Base
+          - suite: vgg11-flat
+            select: Test_VGG11_WWFlatFile
+          - suite: vgg11-state
+            select: Test_VGG11_PyStateDict
+          - suite: vgg11-other
+            select: Test_VGG11 and not (Test_VGG11_Base or Test_VGG11_WWFlatFile or Test_VGG11_PyStateDict)
+          - suite: keras
+            select: Test_Keras or Test_ReadKeras
+          - suite: transformers
+            select: Test_Albert or Test_BaseModel or Test_PeftLayerIterator or Test_FineTunedBertWithLoRA
+          - suite: legacy-other
+            select: not (Test_VGG11 or Test_Keras or Test_ReadKeras or Test_Albert or Test_BaseModel or Test_PeftLayerIterator or Test_FineTunedBertWithLoRA)
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchvision==0.21.0
+          python -m pip install "pytest>=9,<10" numpy==1.26.4 scipy==1.13.1 "pandas<3" \
+            "matplotlib<3.10" scikit-learn==1.5.2 powerlaw==1.5 -e .
+      - name: Install legacy model dependencies
+        if: matrix.suite != 'unit'
+        run: |
+          python -m pip install tensorflow-cpu==2.15.1 transformers==4.46.3 peft==0.13.2
+      - name: Run CPU tests
+        env:
+          SELECT: ${{ matrix.select }}
+        run: |
+          python -c 'import torch; assert torch.version.cuda is None and not torch.cuda.is_available()'
+          if [[ -n "$SELECT" ]]; then
+            python -m pytest tests/test.py -k "$SELECT" -v -ra --tb=short --durations=10 --junitxml=results.xml
+          else
+            python -m pytest tests -v -ra --tb=short --durations=10 --junitxml=results.xml
+          fi
+      - name: Preserve test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-${{ matrix.suite }}
+          path: results.xml
+          if-no-files-found: warn

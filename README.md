@@ -780,3 +780,27 @@ excludes the largest mode and the retained count restores it. The column
 `sharp_mp_erg_log_scale` records $\log g$. The cutoff `detX_val` is in
 original eigenvalue units and `detX_val_unrescaled` is its value divided by $g$.
 
+### Paired singular vectors and entropy
+
+Use `analyze_vectors` to inspect each left and right singular vector pair.
+Use `analyze(vectors=True)` to summarize each layer. Both methods report
+histogram entropy in nats, localization and participation for each side.
+
+```python
+# Example cutoffs only. Neither side has a default high-entropy cutoff.
+options = dict(pl_package="sharp_mp", plot=False,
+               vector_entropy_thresholds={"u": 3.3, "v": 3.6})
+modes = watcher.analyze_vectors(**options)
+layers = watcher.analyze(vectors=True, ERG=True, **options)
+```
+
+Each side uses its own absolute cutoff. A flag is true only when entropy
+strictly exceeds that cutoff. Omit a side to skip its flags and counts.
+The percentages use the number of modes in each group as the denominator.
+For example, `tail_u_high_entropy_pct` gives the percentage of tail modes
+whose left vector exceeds the U cutoff. These cutoffs do not adjust for
+vector length or change the power-law fit or ERG gap.
+
+The tail includes eigenvalues at or above `xmin`. With Sharp MP, this
+count can differ from the posterior count used in the ERG calculation.
+A failed fit or `analyze_vectors(fit_tail=False)` leaves modes unclassified.

@@ -114,7 +114,12 @@ else:
     _eig_full_accurate = lambda W: sp.linalg.eig(W)
     _svd_full_accurate = lambda W: sp.linalg.svd(W, compute_uv=True)
     _svd_reduced_accurate = lambda W: sp.linalg.svd(W, full_matrices=False)
-    _svd_vals_accurate = lambda W: sp.linalg.svd(W, compute_uv=False)
+    def _svd_vals_accurate(W):
+        # Older SciPy releases only accept a single 2-D matrix. NumPy
+        # preserves the batch axes of a convolution's FFT coefficients.
+        if np.ndim(W) > 2:
+            return np.linalg.svd(W, compute_uv=False)
+        return sp.linalg.svd(W, compute_uv=False)
     
     
     

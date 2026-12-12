@@ -29,6 +29,7 @@ import matplotlib.pyplot as plt
 from copy import deepcopy
 import importlib
 import numbers
+from collections.abc import Mapping
 import hashlib
 
 import safetensors
@@ -63,6 +64,26 @@ mpl_logger.setLevel(logging.WARNING)
 
 def _is_empty_string(value):
     return value is None or (isinstance(value, str) and len(value.strip()) == 0)
+
+
+def _vector_thresholds(thresholds):
+    """Validate per-side entropy cutoffs before fitting any layers."""
+    if thresholds is None:
+        return {}
+    if not isinstance(thresholds, Mapping) or any(
+            side not in ('u', 'v') or isinstance(value, bool)
+            or not isinstance(value, numbers.Real) or not np.isfinite(value) or value < 0
+            for side, value in thresholds.items()):
+        raise ValueError("vector_entropy_thresholds must map 'u' and/or 'v' to finite nonnegative values")
+    return dict(thresholds)
+
+
+def _mode_entropy(vector):
+    """Keep SVD roundoff from filling histogram bins for a constant magnitude."""
+    magnitude = np.abs(vector)
+    if np.ptp(magnitude) <= 32 * np.finfo(magnitude.dtype).eps * magnitude.max():
+        return 0.0
+    return discrete_entropy(vector)
 
 
 
@@ -1677,7 +1698,10 @@ class WWLayerIterator(ModelIterator):
                     ww_layer.skipped = False
                 else:
                     logger.debug(f"skipping lazy layer {curr_layer.layer_id}")
-            else:     
+            else:
+                # Avoid allocating the padded FFT grid for excluded convolutions.
+                if self.params.get(CONV2D_FFT) and self.apply_filters(curr_layer):
+                    continue
                 ww_layer = WWLayer(curr_layer, layer_id=curr_layer.layer_id, params=self.params)
                 is_skipped = self.apply_filters(ww_layer)
                 is_supported = self.layer_supported(ww_layer)
@@ -3511,9 +3535,12 @@ class WeightWatcher:
             re/set the channels from the default for the framework
             
         vectors:  bool, default: False
-            Compute the eigenvectors and plots various metrics, including the vector entropy and localization statistics, 
-            both as a sequence (elbow plots) and as histograms
-            Warning:  this takes more memory and some time
+            Summarize entropy, localization and participation for paired left
+            and right singular vectors. This requires a reduced SVD per matrix.
+
+        vector_entropy_thresholds: optional mapping
+            With vectors=True, count modes strictly above the supplied 'u'
+            and/or 'v' cutoffs in nats, overall and in each fitted region.
             
         stacked:   bool, default: False  (experimental)
             Stack all the weight matrices into a single Layer, and analyze
@@ -3635,7 +3662,8 @@ class WeightWatcher:
         params[CHANNELS_STR] = channels
         params[LAYERS] = layers
         params[VECTORS] = vectors
-        params['vector_entropy_thresholds'] = vector_entropy_thresholds
+        if vectors:
+            params['vector_entropy_thresholds'] = _vector_thresholds(vector_entropy_thresholds)
         params[STACKED] = stacked
         params[FIX_FINGERS] = fix_fingers
         params[XMIN_MAX] = xmin_max
@@ -6358,7 +6386,7 @@ class WeightWatcher:
         params.update({SAVEFIG: savefig, PLOT: plot, MIN_EVALS: min_evals,
                        MAX_EVALS: max_evals, CHANNELS_STR: channels, LAYERS: layers,
                        SVD_METHOD: svd_method, PL_PACKAGE: pl_package,
-                       'vector_entropy_thresholds': vector_entropy_thresholds})
+                       'vector_entropy_thresholds': _vector_thresholds(vector_entropy_thresholds)})
         if not WeightWatcher.valid_params(params):
             raise ValueError("Invalid analyze_vectors parameters")
         params = self.normalize_params(params)
@@ -6382,16 +6410,10 @@ class WeightWatcher:
         """
         if params is None:
             params = DEFAULT_PARAMS.copy()
-        thresholds = params.get('vector_entropy_thresholds')
-        thresholds = {} if thresholds is None else thresholds
-        if not isinstance(thresholds, dict) or any(
-                side not in ('u', 'v') or not isinstance(value, numbers.Real)
-                or not np.isfinite(value) or value < 0
-                for side, value in thresholds.items()):
-            raise ValueError("vector_entropy_thresholds must map 'u' and/or 'v' to finite nonnegative values")
+        thresholds = _vector_thresholds(params.get('vector_entropy_thresholds'))
 
         names = ('vec_entropy', 'loc_ratio', 'part_ratio')
-        metrics = (discrete_entropy, localization_ratio, participation_ratio)
+        metrics = (_mode_entropy, localization_ratio, participation_ratio)
         Wmats = ww_layer.Wmats if isinstance(ww_layer.Wmats, list) else [ww_layer.Wmats]
         records = []
         for matrix_id, W in enumerate(Wmats):
@@ -6438,7 +6460,7 @@ class WeightWatcher:
             reference = np.asarray(getattr(ww_layer, 'evals', evals))
             if (reference.shape == evals.shape and
                     np.allclose(np.sort(reference), evals, rtol=1e-4,
-                                atol=1e-12 * max(1.0, float(evals[-1])))):
+                                atol=1e-12 * float(evals[-1]))):
                 evals = np.sort(reference)
             data['region'] = np.where(evals < xmin, 'bulk', 'tail')
             data['xmin'] = xmin

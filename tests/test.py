@@ -648,9 +648,9 @@ class Test_PyTorchLayers(Test_Base):
         actual_type = str(type(ww_layer))
         self.assertEqual(expected_type, actual_type)
         
-        expected_name = "Linear"
-        actual_name = ww_layer.name
-        self.assertEqual(expected_name, actual_name)
+        self.assertEqual(ww_layer.name, "fc")
+        self.assertIsInstance(ww_layer.framework_layer.layer, nn.Linear)
+        self.assertIs(ww_layer.framework_layer.layer, self.model.fc)
         
         framework_layer = ww_layer.framework_layer
         self.assertTrue(framework_layer is not None)
@@ -5332,36 +5332,25 @@ class Test_Pandas(Test_Base):
         
 
     def test_column_names_analyze_detX(self):
-        expected_columns = ['layer_id', 'name', 'D',  'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'detX_num', 'num_ERG_spikes', 'ERG_gap', 'detX_val',
-                            'detX_val_unrescaled', 'entropy',  'has_esd',
-                            'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
-                            'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_pl_spikes', 'rank_loss', 'rf', 'sigma',
-                            'spectral_norm', 'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
+        expected_columns = [
+            'layer_id', 'name', 'D', 'ERG_gap', 'M', 'N', 'Q', 'alpha',
+            'alpha_weighted', 'detX_num', 'detX_val', 'detX_val_unrescaled',
+            'entropy', 'has_esd', 'lambda_max', 'layer_type', 'log_alpha_norm',
+            'log_norm', 'log_spectral_norm', 'longname', 'matrix_rank', 'norm',
+            'num_ERG_spikes', 'num_evals', 'num_pl_spikes', 'rank_loss', 'rf',
+            'sigma', 'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min',
+            'warning', 'weak_rank_loss', 'xmax', 'xmin',
+        ]
 
-
-
-        details = self.watcher.analyze(layers=[67], detX=True)  
+        details = self.watcher.analyze(layers=[67], detX=True)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
         self.assertEqual(len(expected_columns), len(details.columns))
         self.assertEqual(expected_columns, list(details.columns))
 
     def test_column_names_analyze_ERG_alias(self):
-        expected_columns = ['layer_id', 'name', 'D',  'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'detX_num', 'num_ERG_spikes', 'ERG_gap', 'detX_val',
-                            'detX_val_unrescaled', 'entropy',  'has_esd',
-                            'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
-                            'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_pl_spikes', 'rank_loss', 'rf', 'sigma',
-                            'spectral_norm', 'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
-
-        details = self.watcher.analyze(layers=[67], detX=False, ERG=True)
-        self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
-        self.assertEqual(len(expected_columns), len(details.columns))
-        self.assertEqual(expected_columns, list(details.columns))
+        expected = self.watcher.analyze(layers=[67], detX=True)
+        actual = self.watcher.analyze(layers=[67], detX=False, ERG=True)
+        pd.testing.assert_frame_equal(actual, expected)
 
     def test_column_names_analyze_randomize(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'alpha',

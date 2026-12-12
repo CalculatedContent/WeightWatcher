@@ -106,12 +106,14 @@ if has_mac_accelerate():
     logger.debug("Using NumPy with macOS Accelerate for accurate spectral solvers")
     _eig_full_accurate = lambda W: np.linalg.eig(W)
     _svd_full_accurate = lambda W: np.linalg.svd(W, compute_uv=True)
+    _svd_reduced_accurate = lambda W: np.linalg.svd(W, full_matrices=False)
     _svd_vals_accurate = lambda W: np.linalg.svd(W, compute_uv=False)
 
 else:
     logger.debug("Using SciPy for accurate spectral solvers")
     _eig_full_accurate = lambda W: sp.linalg.eig(W)
     _svd_full_accurate = lambda W: sp.linalg.svd(W, compute_uv=True)
+    _svd_reduced_accurate = lambda W: sp.linalg.svd(W, full_matrices=False)
     _svd_vals_accurate = lambda W: sp.linalg.svd(W, compute_uv=False)
     
     
@@ -370,6 +372,24 @@ def svd_full(W, method=ACCURATE_SVD):
     elapsed_ms = 1000.0 * (time.perf_counter() - t0)
     trace_event("svd_full_end", matrix_shape=shape, method=method, elapsed_ms=elapsed_ms, caller_module=caller_module, caller_function=caller_function)
     return out
+
+def svd_reduced(W, method=ACCURATE_SVD):
+    """Return paired U, s, Vh without allocating unpaired null-space vectors.
+
+    Uses the same fast backend priority as the other spectral solvers.
+    The CUDA factors retain float32 (or complex64) precision for vector metrics.
+    """
+    assert method in (ACCURATE_SVD, FAST_SVD), method
+    if method == FAST_SVD and _cuda_available:
+        with torch.no_grad():
+            dtype = np.complex64 if np.iscomplexobj(W) else np.float32
+            M = torch.as_tensor(np.asarray(W, dtype=dtype, order="C"), device="cuda")
+            return tuple(t.cpu().numpy() for t in torch.linalg.svd(M, full_matrices=False))
+    if method == FAST_SVD and _tpu_device is not None:
+        return tuple(t.numpy(force=True) for t in torch.linalg.svd(
+            _to_tpu(W), full_matrices=False))
+    return _svd_reduced_accurate(W)
+
 
 def svd_vals(W, method=ACCURATE_SVD):
     assert method.lower() in [ACCURATE_SVD, FAST_SVD], method 

@@ -3437,7 +3437,8 @@ class WeightWatcher:
                 base_model=None,
                 peft = DEFAULT_PEFT,
                 inverse = False,
-                include_moe_experts=False
+                include_moe_experts=False,
+                vector_entropy_thresholds=None
                 ):
         """
         Analyze the weight matrices of a model.
@@ -3634,6 +3635,7 @@ class WeightWatcher:
         params[CHANNELS_STR] = channels
         params[LAYERS] = layers
         params[VECTORS] = vectors
+        params['vector_entropy_thresholds'] = vector_entropy_thresholds
         params[STACKED] = stacked
         params[FIX_FINGERS] = fix_fingers
         params[XMIN_MAX] = xmin_max
@@ -6340,210 +6342,194 @@ class WeightWatcher:
 
 
     def analyze_vectors(self, model=None, layers=[], min_evals=DEFAULT_MIN_EVALS, max_evals=DEFAULT_MAX_EVALS,
-                plot=True,  savefig=DEF_SAVE_DIR, channels=None):
-        """Seperate method to analyze the eigenvectors of each layer"""
-        
-        self.set_model_(model)          
-        
-        params=DEFAULT_PARAMS.copy()
-        params[SAVEFIG] = savefig
-        
-        logger.debug("params {}".format(params))
-        if not WeightWatcher.valid_params(params):
-            msg = "Error, params not valid: \n {}".format(params)
-            logger.error(msg)
-            raise Exception(msg)
-        
-        params = self.normalize_params(params)
-        logger.info("params {}".format(params))
+                        plot=True, savefig=DEF_SAVE_DIR, channels=None, svd_method=FAST_SVD,
+                        pl_package=WW_POWERLAW_PACKAGE, fit_tail=True, vector_entropy_thresholds=None):
+        """Return one row per paired singular mode for the selected layers.
 
-        layer_iterator = self.make_layer_iterator(model=self.model, layers=layers, params=params)
-        
-        for id, ww_layer in enumerate(layer_iterator):
-            if not ww_layer.skipped and ww_layer.has_weights:
-                logger.info("LAYER: {} {}  : {}".format(ww_layer.layer_id, ww_layer.the_type, type(ww_layer.frameword_layer)))
-                self.apply_analyze_eigenvectors(ww_layer, params)
-                
-        return   
-
-
-    def apply_analyze_eigenvectors(self, ww_layer, params=None):
-        """Compute and plot eigenvectors metrics: 
-
-        - vector_entropies
-        - localization_ratios
-        - participation_ratios
-        
-        Note:  no  normalization is applied
-        
-        Does not modify the ww_layer (yet)
-        
+        U and V refer to the rows and columns of each matrix in Wmats,
+        respectively (after WeightWatcher's framework-specific extraction).
+        The legacy histogram entropy and localization/participation ratios
+        are unchanged. By default fit the ESD to identify bulk and tail.
+        Optional absolute entropy thresholds are a mapping with keys 'u'
+        and/or 'v'; these are not dimension-calibrated significance tests.
         """
-        
-        if params is None: params = DEFAULT_PARAMS.copy()
-        
-        layer_id = ww_layer.layer_id
-        plot_id = ww_layer.plot_id
-        layer_alias = self._preferred_layer_name(ww_layer)
-        layer_name = self._append_longname(f"Layer {plot_id}", layer_alias)
+        self.set_model_(model)
+        params = DEFAULT_PARAMS.copy()
+        params.update({SAVEFIG: savefig, PLOT: plot, MIN_EVALS: min_evals,
+                       MAX_EVALS: max_evals, CHANNELS_STR: channels, LAYERS: layers,
+                       SVD_METHOD: svd_method, PL_PACKAGE: pl_package,
+                       'vector_entropy_thresholds': vector_entropy_thresholds})
+        if not WeightWatcher.valid_params(params):
+            raise ValueError("Invalid analyze_vectors parameters")
+        params = self.normalize_params(params)
+        frames = []
+        for ww_layer in self.make_layer_iterator(model=self.model, layers=layers, params=params):
+            if not ww_layer.skipped and ww_layer.has_weights:
+                self.apply_normalize_Wmats(ww_layer, params)
+                data = self.apply_analyze_eigenvectors(ww_layer, params, fit_tail=fit_tail)
+                if not data.empty:
+                    frames.append(data)
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
-        M = ww_layer.M
-        N = ww_layer.N    
-        
-        Wmats = ww_layer.Wmats
-        if type(Wmats) is not list:
-            Wmats = [Wmats]
 
-        savedir = params.get(SAVEDIR)
-        savefig = params.get(SAVEFIG)
-        all_evals = []
+    def apply_analyze_eigenvectors(self, ww_layer, params=None, fit_tail=False):
+        """Analyze paired left/right singular vectors, retaining legacy summary columns.
 
-        all_vec_entropies = []
-        all_loc_ratios = []
-        all_part_ratios = []
-        
-        for W in Wmats:
-            W = W.astype(float)
-            if W.shape[0]<=W.shape[1]:
-                X = np.matmul(W, W.T)
-            else:
-                X = np.matmul(W.T, W)
+        All metrics use the existing unnormalized definitions. The fitted xmin
+        splits the paired spectrum into bulk (< xmin) and tail (>= xmin).
+        Missing or failed fits leave modes unclassified. Degenerate singular
+        subspaces may have nonunique individual vector metrics.
+        """
+        if params is None:
+            params = DEFAULT_PARAMS.copy()
+        thresholds = params.get('vector_entropy_thresholds')
+        thresholds = {} if thresholds is None else thresholds
+        if not isinstance(thresholds, dict) or any(
+                side not in ('u', 'v') or not isinstance(value, numbers.Real)
+                or not np.isfinite(value) or value < 0
+                for side, value in thresholds.items()):
+            raise ValueError("vector_entropy_thresholds must map 'u' and/or 'v' to finite nonnegative values")
 
-            evals, V = eig_full(X, method=params[SVD_METHOD])
-            all_evals.extend(evals)
+        names = ('vec_entropy', 'loc_ratio', 'part_ratio')
+        metrics = (discrete_entropy, localization_ratio, participation_ratio)
+        Wmats = ww_layer.Wmats if isinstance(ww_layer.Wmats, list) else [ww_layer.Wmats]
+        records = []
+        for matrix_id, W in enumerate(Wmats):
+            W = np.asarray(W, dtype=np.complex128 if np.iscomplexobj(W) else np.float64)
+            if W.ndim != 2:
+                raise ValueError("Singular-vector analysis requires two-dimensional weight matrices")
+            U, s, Vh = svd_reduced(W, method=params[SVD_METHOD])
+            # Match the number of modes in the fitted ESD, including partial spectra.
+            n_comp = int(getattr(ww_layer, 'num_components', len(s)))
+            for mode in range(min(len(s), n_comp)):
+                u, v = U[:, mode], Vh[mode, :].conj()
+                record = {'layer_id': ww_layer.layer_id, 'name': ww_layer.name,
+                          'longname': getattr(ww_layer, 'longname', ww_layer.name),
+                          'matrix_id': matrix_id, 'mode': mode, 'singular_value': float(s[mode]),
+                          'eigenvalue': float(s[mode]) ** 2,
+                          'u_length': len(u), 'v_length': len(v)}
+                for side, vector in (('u', u), ('v', v)):
+                    for name, metric in zip(names, metrics):
+                        record[f'{side}_{name}'] = float(metric(vector))
+                    if side in thresholds:
+                        record[f'{side}_high_entropy'] = record[f'{side}_vec_entropy'] > thresholds[side]
+                records.append(record)
 
-            vec_entropies = []
-            loc_ratios = []
-            part_ratios = []
-                
-            for col in range(min(M,N)):
-                vec_entropies.append(discrete_entropy(V[:,col]))
-                loc_ratios.append(localization_ratio(V[:,col]))
-                part_ratios.append(participation_ratio(V[:,col]))
+        data = pd.DataFrame.from_records(records)
+        if data.empty:
+            return data
+        data = data.sort_values('eigenvalue', kind='stable').reset_index(drop=True)
+        if fit_tail:
+            # The standalone entry point can fit the spectrum without a second SVD.
+            ww_layer.evals = data.eigenvalue.to_numpy()
+            fit_params = dict(params, **{PLOT: False, SAVEFIG: False})
+            self.apply_powerlaw(ww_layer, fit_params)
 
-            all_vec_entropies.extend(vec_entropies)
-            all_loc_ratios.extend(loc_ratios)  
-            all_part_ratios.extend(part_ratios)   
-                
-        
-        sort_ids = np.argsort(all_evals)
-                
+        xmin = getattr(ww_layer, 'xmin', None)
+        split = (isinstance(xmin, numbers.Real) and np.isfinite(xmin) and xmin > 0
+                 and getattr(ww_layer, 'status', None) != FAILED)
+        data['region'] = 'unclassified'
+        data['xmin'] = np.nan
+        if split:
+            # The fit may have used svdvals rather than the factorization.
+            # If the spectra agree, classify by matched ranks to keep a mode
+            # at xmin in the tail despite solver roundoff.
+            evals = data.eigenvalue.to_numpy()
+            reference = np.asarray(getattr(ww_layer, 'evals', evals))
+            if (reference.shape == evals.shape and
+                    np.allclose(np.sort(reference), evals, rtol=1e-4,
+                                atol=1e-12 * max(1.0, float(evals[-1])))):
+                evals = np.sort(reference)
+            data['region'] = np.where(evals < xmin, 'bulk', 'tail')
+            data['xmin'] = xmin
+
+        # Overall and split summaries for both sides. Keep the historical
+        # bulk_mean_vec_entropy etc. aliases for the smaller Gram side.
+        ww_layer.add_column('num_vector_modes', len(data))
+        bulk = data.region == 'bulk'
+        tail = data.region == 'tail'
+        if split:
+            ww_layer.add_column('num_bulk_vector_modes', int(bulk.sum()))
+            ww_layer.add_column('num_tail_vector_modes', int(tail.sum()))
+        for name in names:
+            for side in ('u', 'v'):
+                values = data[f'{side}_{name}'].to_numpy()
+                ww_layer.add_column(f'mean_{side}_{name}', float(values.mean()))
+                ww_layer.add_column(f'var_{side}_{name}', float(values.var()))
+                if split:
+                    for region, mask in (('bulk', bulk), ('tail', tail)):
+                        selected = values[mask.to_numpy()]
+                        ww_layer.add_column(f'{region}_mean_{side}_{name}',
+                                            float(selected.mean()) if len(selected) else np.nan)
+                        ww_layer.add_column(f'{region}_var_{side}_{name}',
+                                            float(selected.var()) if len(selected) else np.nan)
+                    if name == 'vec_entropy':
+                        bm, tm = getattr(ww_layer, f'bulk_mean_{side}_{name}'), getattr(ww_layer, f'tail_mean_{side}_{name}')
+                        ww_layer.add_column(f'tail_minus_bulk_{side}_{name}', tm - bm)
+                        ww_layer.add_column(f'tail_to_bulk_{side}_{name}', tm / bm if bm > 0 else np.nan)
+            if split:
+                legacy = np.where(data.u_length <= data.v_length,
+                                  data[f'u_{name}'], data[f'v_{name}'])
+                for region, mask in (('bulk', bulk), ('tail', tail)):
+                    selected = legacy[mask.to_numpy()]
+                    ww_layer.add_column(f'{region}_mean_{name}',
+                                        float(selected.mean()) if len(selected) else np.nan)
+                    ww_layer.add_column(f'{region}_var_{name}',
+                                        float(selected.var()) if len(selected) else np.nan)
+
+        for side, threshold in thresholds.items():
+            ww_layer.add_column(f'{side}_entropy_threshold', threshold)
+            regions = [('all', np.ones(len(data), dtype=bool))]
+            if split:
+                regions += [('bulk', bulk.to_numpy()), ('tail', tail.to_numpy())]
+            for region, mask in regions:
+                flags = data[f'{side}_high_entropy'].to_numpy()[mask]
+                ww_layer.add_column(f'{region}_{side}_high_entropy_count', int(flags.sum()))
+                ww_layer.add_column(f'{region}_{side}_high_entropy_pct',
+                                    float(100 * flags.mean()) if len(flags) else np.nan)
+
         if params[PLOT]:
-            fig, axs = plt.subplots(4, figsize=(8, 12))
-            
-            fig.suptitle("Vector Localization Metrics for {}".format(layer_name))   
-            
-            data = np.array(all_vec_entropies)[sort_ids]
-            axs[0].scatter(np.arange(len(data)), data, marker=".", label='vec_entropy')
-            axs[0].set_ylabel("Vector Entropies")        
-            axs[0].label_outer()   
-            
-            data = np.array(all_loc_ratios)[sort_ids]        
-            axs[1].scatter(np.arange(len(data)), data, marker=".", label='loc_ratio')
-            axs[1].set_ylabel("Localization Ratios")            
-            axs[1].label_outer()   
-            
-            data = np.array(all_part_ratios)[sort_ids]        
-            axs[2].scatter(np.arange(len(data)), data, marker=".", label='part_ratio')
-            axs[2].set_ylabel("Participation Ratios")  
-            axs[2].label_outer()     
-            
-            data = np.array(all_evals)[sort_ids]        
-            axs[3].scatter(np.arange(len(data)), data, marker=".", label='eigenvalue')
-            axs[3].set_ylabel("Eigenvalues")  
-            axs[3].label_outer() 
-            
-        
-            sorted_evals = np.array(all_evals)[sort_ids]        
-            if ww_layer.has_column('xmin'):
-                xmin = ww_layer.xmin
-                #find index of eigenvalue closest to xmin
-                
-                xvals = np.where(sorted_evals < xmin)[0]
-                if len(xvals)>0:
-                    xval = xvals[-1]
-                    for ax in axs:
-                        ax.axvline(x=xval, color='r', label='xmin')
-                        ax.legend()
-                else:
-                    logger.warning("xmin can not be displayed")
-        
-            if savefig:
-                save_fig(plt, "vector_metrics", ww_layer.plot_id, savedir)
-            plt.show(); plt.clf()
+            layer_name = self._append_longname(f"Layer {ww_layer.plot_id}", self._preferred_layer_name(ww_layer))
+            titles = ('Vector Entropy', 'Localization Ratio', 'Participation Ratio')
+            fig, axs = plt.subplots(4, figsize=(8, 12), sharex=True)
+            fig.suptitle(f"Singular Vector Metrics for {layer_name}")
+            for ax, name, title in zip(axs[:3], names, titles):
+                for side, label in (('u', 'Left (U)'), ('v', 'Right (V)')):
+                    ax.scatter(np.arange(len(data)), data[f'{side}_{name}'], marker='.', label=label)
+                ax.set_ylabel(title)
+                ax.legend()
+            axs[3].scatter(np.arange(len(data)), data.eigenvalue, marker='.')
+            axs[3].set_ylabel("Eigenvalue")
+            axs[3].set_xlabel("Mode rank (ascending eigenvalue)")
+            if split:
+                for ax in axs:
+                    ax.axvline(int(bulk.sum()) - 0.5, color='r', linestyle='--')
+            if params.get(SAVEFIG):
+                save_fig(plt, "vector_metrics", ww_layer.plot_id, params.get(SAVEDIR))
+            plt.show()
+            plt.close(fig)
 
-        # Histogram plots, similar to the JMLR paper
-        if ww_layer.has_column('xmin'):
-            xmin = ww_layer.xmin
-            #find index of eigenvalue closest to xmin
-            sorted_evals = np.array(all_evals)[sort_ids]        
-            bulk_ids = np.where(sorted_evals < xmin)[0]
-            tail_ids = np.where(sorted_evals >= xmin)[0]
-            
-            
-            if len(bulk_ids)==0:
-                logger.warning("no bulk data to plot, xmin={:0.2f}".format(xmin))
-            if len(tail_ids)==0:
-                logger.warning("no tail data to plot, xmin={:0.2f}".format(xmin))
+            if split:
+                fig, axs = plt.subplots(3, 2, figsize=(10, 9))
+                fig.suptitle(f"Singular Vector Bulk/Tail Metrics for {layer_name}")
+                for i, (name, title) in enumerate(zip(names, titles)):
+                    for j, (side, label) in enumerate((('u', 'Left (U)'), ('v', 'Right (V)'))):
+                        ax = axs[i, j]
+                        for region, mask, color in (('bulk', bulk, 'blue'), ('tail', tail, 'purple')):
+                            selected = data.loc[mask, f'{side}_{name}'].to_numpy()
+                            if len(selected):
+                                ax.hist(selected, bins=100, color=color, alpha=0.5, label=region, density=True)
+                        ax.set_title(f'{label}: {title}')
+                        if len(data.loc[bulk | tail]):
+                            ax.legend()
+                fig.tight_layout()
+                if params.get(SAVEFIG):
+                    save_fig(plt, "vector_histograms", ww_layer.plot_id, params.get(SAVEDIR))
+                plt.show()
+                plt.close(fig)
+        return data
 
-            arrays = [all_vec_entropies, all_loc_ratios, all_part_ratios]
-            titles = ["Vector Entropies", "Localization Ratios", "Participation Ratios"]
-            names  = ['vec_entropy', 'loc_ratio', 'part_ratio']
-            
-            #layer stats
-            for name, arr in zip(names,arrays):     
-                data = np.array(arr)[sort_ids]        
-                bulk_data = data[bulk_ids]
-                tail_data = data[tail_ids]
-                
-                bulk_mean, bulk_var = np.mean(bulk_data), np.var(bulk_data)
-                tail_mean, tail_var = np.mean(tail_data), np.var(tail_data)
 
-                ww_layer.add_column("bulk_mean_{}".format(name), bulk_mean)
-                ww_layer.add_column("bulk_var_{}".format(name), bulk_var)
- 
-                ww_layer.add_column("tail_mean_{}".format(name), tail_mean)
-                ww_layer.add_column("tail_var_{}".format(name), tail_var)
-                    
-
-            if params[PLOT]:
-                fig, axs = plt.subplots(3)
-                fig.suptitle("Vector Bulk/Tail Metrics for {}".format(layer_name))   
-                
-                arrays = [all_vec_entropies, all_loc_ratios, all_part_ratios]
-                titles = ["Vector Entropies", "Localization Ratios", "Participation Ratios"]
-                
-                for ix, ax in enumerate(axs):
-                    arr = arrays[ix]
-                    title = titles[ix]
-                    
-                    data = np.array(arr)[sort_ids]        
-                    bulk_data = data[bulk_ids]
-                    tail_data = data[tail_ids]
-                    
-                    
-                    # should never happen
-                    if len(bulk_data)>0:
-                        ax.hist(bulk_data, bins=100, color='blue', alpha=0.5, label='bulk', density=True)
-    
-                    # might happen
-                    if len(tail_data) > 0:
-                        ax.hist(tail_data, bins=100, color='purple', alpha=0.5, label='tail', density=True)
-    
-                    ax.set_ylabel(title) 
-                    ax.label_outer() 
-                    ax.legend()
-                    
-                    
-                
-                if savefig:
-                    save_fig(plt, "vector_histograms", ww_layer.plot_id, savedir)
-                plt.show(); plt.clf()
-       
-       
-        return
-    
-    
     # TODO: add
     #   NOT IMPLEMENTED YET BELOW
     # 

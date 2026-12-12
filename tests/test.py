@@ -4853,10 +4853,10 @@ class Test_RMT_Util(Test_Base):
         expected_has_accelerate = False
         
         import platform
-        import numpy.distutils.system_info as sysinfo
 
         mac_arch = platform.machine()
         if mac_arch == 'arm64':
+            import numpy.distutils.system_info as sysinfo
             info = sysinfo.get_info('accelerate')
             if info is not None and len(info)>0:
                 for x in info['extra_link_args']:
@@ -5073,8 +5073,7 @@ class Test_PyTorchSVD(Test_Base):
 
     def test_torch_svd(self):
         if RMT_Util._svd_full_fast is RMT_Util._svd_full_accurate:
-            print("Warning: Unable to test PyTorch SVD method because torch / CUDA or MPS not available")
-            return
+            self.skipTest("No accelerated PyTorch SVD backend available")
 
         model = models.vgg11(weights='VGG11_Weights.IMAGENET1K_V1')
         watcher = ww.WeightWatcher(model = model, log_level=logging.WARNING)
@@ -5516,46 +5515,40 @@ class Test_SVDLowrank(unittest.TestCase):
 
 class TestSmoothWTorch(unittest.TestCase):
     def setUp(self):
-        self.W = np.random.rand(10, 5)  # Example random matrix
-        self.n_comp = 4  # Number of components for low-rank approximation
+        # A separated fifth singular value makes the optimal rank-four error known.
+        self.n_comp = 4
+        self.discarded = 0.01
+        self.W = np.zeros((10, 5))
+        np.fill_diagonal(self.W, [1.0, 0.75, 0.5, 0.25, self.discarded])
 
-        # Skip tests if CUDA is not available
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
+        # _smooth_W_torch uses randomized SVD on CPU. Preserve the caller's RNG.
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(42)
+            self.smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
 
     def test_smooth_W_torch_shape(self):
         """Test that the smoothed matrix has the correct shape."""
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        self.assertEqual(smoothed_W.shape, self.W.shape, "Smoothed matrix should have the same shape as input matrix.")
+        self.assertEqual(self.smoothed_W.shape, self.W.shape)
 
     def test_smooth_W_torch_type(self):
         """Test that the output is a numpy array."""
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        self.assertIsInstance(smoothed_W, np.ndarray, "Output should be a numpy array.")
+        self.assertIsInstance(self.smoothed_W, np.ndarray)
 
     def test_smooth_W_torch_rank(self):
-        """Test that the rank of the smoothed matrix does not exceed the specified number of components."""
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        u, s, vh = np.linalg.svd(smoothed_W, full_matrices=False)
-        print("s=",s)
-        rank = np.count_nonzero(s > 1e-7)
-        print('rank=',rank)
-        self.assertLessEqual(rank, self.n_comp, "Rank of smoothed matrix should not exceed specified number of components.")
+        """All four retained components should have nonzero singular values."""
+        self.assertEqual(np.linalg.matrix_rank(self.smoothed_W, tol=1e-7), self.n_comp)
 
     def test_smooth_W_torch_values(self):
-        """Optionally, test certain properties of values, like approximation error."""
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        difference_norm = np.linalg.norm(self.W - smoothed_W, ord='fro')
-        self.assertLess(difference_norm, 0.75, "Smoothed matrix should approximate the original matrix within a reasonable error.")
+        """The Frobenius error equals the single discarded singular value."""
+        difference_norm = np.linalg.norm(self.W - self.smoothed_W, ord='fro')
+        self.assertAlmostEqual(difference_norm, self.discarded, places=6)
 
     def test_smooth_W_torch_singular_values(self):
         """Test that the top N singular values of smoothed_W match those of the original W."""
-        
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        
+
         # Compute the singular values of the original and smoothed matrices
         original_singular_values = np.linalg.svd(self.W, compute_uv=False)
-        smoothed_singular_values = np.linalg.svd(smoothed_W, compute_uv=False)
+        smoothed_singular_values = np.linalg.svd(self.smoothed_W, compute_uv=False)
         
         # Compare the top N singular values
         np.testing.assert_almost_equal(

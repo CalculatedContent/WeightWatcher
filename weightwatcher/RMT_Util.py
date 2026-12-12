@@ -89,6 +89,7 @@ def has_mac_accelerate():
     mac_arch = platform.machine()
     if mac_arch == 'arm64':
         return check_accelerate()
+    return False
                         
 
 
@@ -272,7 +273,15 @@ elif _tpu_device is not None:
         return torch.as_tensor(np.asarray(M, dtype=dtype, order="C"), device=_tpu_device)
 
     def _eig_full_fast(M):
-        M = np.asarray(M)
+        if torch.is_tensor(M):
+            # NumPy cannot represent bfloat16. Preserve other input precision
+            # for the Hermitian check and any accurate CPU fallback.
+            M = M.detach().cpu()
+            if M.dtype == torch.bfloat16:
+                M = M.float()
+            M = M.numpy(force=True)
+        else:
+            M = np.asarray(M)
         if M.ndim < 2 or not np.array_equal(M, M.swapaxes(-1, -2).conj()):
             return _eig_full_accurate(M)
 
@@ -351,7 +360,7 @@ def svd_full(W, method=ACCURATE_SVD):
     caller = inspect.stack()[1]
     caller_module = caller.frame.f_globals.get("__name__", "")
     caller_function = caller.function
-    shape = tuple(np.asarray(W).shape)
+    shape = tuple(np.shape(W))
     trace_event("svd_full_start", matrix_shape=shape, method=method, caller_module=caller_module, caller_function=caller_function)
     t0 = time.perf_counter()
     if method == ACCURATE_SVD:

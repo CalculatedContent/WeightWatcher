@@ -25,15 +25,16 @@ if torch is not None:
                 u = torch.linspace(1.0, 2.0, steps=12)
                 v = torch.linspace(-2.0, 1.0, steps=16)
                 self.fc1.weight.copy_(35.0 * torch.outer(u, v))
+                # A single outlier survives permutation of the smooth rank-one matrix.
+                self.fc1.weight[0, 0] += 1000.0
 
 
 def test_analyze_traps_bundle_roundtrip(tmp_path):
     model = TinyTrapNet()
     watcher = ww.WeightWatcher(model=model)
-    trap_df, bundles = analyze_traps_bundle(watcher, save_bundle=True, bundle_dir=str(tmp_path), checkpoint_id="1")
+    trap_df, bundles = analyze_traps_bundle(watcher, seed=123, save_bundle=True, bundle_dir=str(tmp_path), checkpoint_id="1")
     assert isinstance(trap_df, pd.DataFrame)
-    if len(trap_df) == 0 or len(bundles) == 0:
-        pytest.skip("no traps")
+    assert not trap_df.empty and bundles
     row = trap_df.iloc[0]
     b = bundles[int(row.layer_id)]
     assert row.permute_fingerprint == b.permute_fingerprint
@@ -46,8 +47,7 @@ def test_remove_single_trap_from_bundle_independent_of_seed():
     model = TinyTrapNet()
     watcher = ww.WeightWatcher(model=model)
     trap_df, bundles = analyze_traps_bundle(watcher, seed=111)
-    if len(trap_df) == 0:
-        pytest.skip("no traps")
+    assert not trap_df.empty
     row = trap_df.iloc[0]
     b = bundles[int(row.layer_id)]
 
@@ -63,8 +63,7 @@ def test_remove_single_trap_from_bundle_independent_of_seed():
 def test_remove_single_trap_mismatch_raises():
     model = TinyTrapNet()
     trap_df, bundles = analyze_traps_bundle(ww.WeightWatcher(model=model), seed=123)
-    if len(trap_df) == 0:
-        pytest.skip("no traps")
+    assert not trap_df.empty
     row = trap_df.iloc[0].copy()
     b = bundles[int(row.layer_id)]
     row["permute_fingerprint"] = "bad"

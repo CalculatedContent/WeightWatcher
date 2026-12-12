@@ -49,8 +49,13 @@ def test_invalid_bulk_id_errors():
     watcher = ww.WeightWatcher(model=model)
     randomized_model, state = watcher.randomize_model(model=model, rng=123, return_state=True)
     _, state = watcher.analyze_traps(randomized_model=randomized_model, trap_state=state, return_artifacts=True, return_bulk_ids=True, plot=False)
-    with pytest.raises(ValueError):
-        watcher.remove_modes(mode_ids_by_layer={999:[1]}, mode_type='bulk', randomized_model=randomized_model, trap_state=state, plot=False)
+    lid = next(iter(state["layers"]))
+    before = randomized_model.fc.weight.detach().clone()
+    for ids in ({999: [1]}, {str(lid): [1], "999": [1]}):
+        with pytest.raises(ValueError, match="unknown layer_id for bulk ids: 999"):
+            watcher.remove_modes(mode_ids_by_layer=ids, mode_type='bulk',
+                                 randomized_model=randomized_model, trap_state=state, plot=False)
+        assert torch.equal(randomized_model.fc.weight, before)
 
 
 def test_bulk_only_has_mp_edges_and_nonempty():

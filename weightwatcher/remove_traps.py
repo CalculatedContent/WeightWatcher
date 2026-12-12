@@ -311,6 +311,11 @@ def remove_traps(ww, randomized_model=None, layers=[], trap_indices=None, traps=
                  base_model=None, peft=DEFAULT_PEFT, trap_state=None, trap_artifacts=None, bulk_ids_by_layer=None, mode_type="trap"):
     if trap_indices is not None and bulk_ids_by_layer is not None:
         raise ValueError("Pass either trap_indices/traps or bulk_ids_by_layer, not both.")
+    if isinstance(bulk_ids_by_layer, dict) and trap_state is not None:
+        # Unknown layers never reach the iterator. Check before changing any weights.
+        for layer_id in bulk_ids_by_layer:
+            if int(layer_id) not in trap_state.get("layers", {}):
+                raise ValueError(f"unknown layer_id for bulk ids: {layer_id}")
     # PR359 compatibility path: passing traps=<DataFrame> instead of trap_indices=[...]
     if trap_indices is None and traps is not None:
         trap_indices = _trap_indices_from_traps_df(traps)

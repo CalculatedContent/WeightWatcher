@@ -441,7 +441,7 @@ class PyStateDictLayer(FrameworkLayer):
 
     
     @staticmethod                  
-    def get_layer_iterator(model_state_dict, start_id=1, layer_map=None):
+    def get_layer_iterator(model_state_dict, start_id=1, layer_map=None, include_moe_experts=False):
         
         from copy import deepcopy
         """model is just a dict, but we need the name of the dict
@@ -491,6 +491,9 @@ class PyStateDictLayer(FrameworkLayer):
                         layer_id += 1 # because we always start at 1 , we increment this after, not before
                         yield the_layer
 
+            if include_moe_experts:
+                yield from model_state_dict.moe_layers(layer_map, layer_id)
+
         return layer_iter_(model_state_dict, layer_map)
     
     
@@ -533,6 +536,27 @@ class PyStateDictLayer(FrameworkLayer):
 
         
       
+class SafeTensorProjection(FrameworkLayer):
+    """A dense projection read from a safetensors tensor or one expert slice."""
+
+    def __init__(self, layer_id, key, tensor_slice, shape, expert_id=None):
+        name = key if expert_id is None else f"{key}.expert_{expert_id:03d}"
+        super().__init__(key, layer_id, name, longname=name, the_type=LAYER_TYPE.DENSE,
+                         framework=FRAMEWORK.PYSTATEDICT, channels=CHANNELS.LAST, lazy=True)
+        self.tensor_slice = tensor_slice
+        self.expert_id = expert_id
+        self.M, self.N = sorted(shape)
+        self.rf = 1
+        self.has_weights = True
+
+    def get_weights_and_biases(self):
+        weights = self.tensor_slice[:] if self.expert_id is None else self.tensor_slice[self.expert_id]
+        return True, torch_T_to_np(weights), False, None
+
+    def replace_layer_weights(self, W, B=None):
+        raise NotImplementedError("Safetensors expert projections are read-only")
+
+
 class PyStateDictDir(PyStateDictLayer):
     """Class that reads a list of pyStateDict .bin files (or .safetensors) 
     specified by the directory
@@ -641,7 +665,7 @@ class PyStateDictDir(PyStateDictLayer):
     
     
     @staticmethod
-    def get_layer_iterator(model_dir, start_id=1, layer_map=None):
+    def get_layer_iterator(model_dir, start_id=1, layer_map=None, include_moe_experts=False):
         # TODO:  if layer_map is set, use this ordered
         # TODO:  find layer in the list of layers provided, skip if layer not found
         #        notice: we could use layer_map from the other model
@@ -678,7 +702,9 @@ class PyStateDictDir(PyStateDictLayer):
                 safetensors_dict = SafeTensorDict(fileglob)
                             
                 current_start_id += num_layers_yielded 
-                sub_layer_iter = PyStateDictLayer.get_layer_iterator(safetensors_dict, start_id = current_start_id, layer_map=layer_map)
+                sub_layer_iter = PyStateDictLayer.get_layer_iterator(
+                    safetensors_dict, start_id=current_start_id, layer_map=layer_map,
+                    include_moe_experts=include_moe_experts)
                 for layer in sub_layer_iter:
                     num_layers_yielded += 1  # Increment the counter
                     yield layer
@@ -695,7 +721,8 @@ class PyStateDictDir(PyStateDictLayer):
 
                     # Yield individual layers
                     current_start_id += num_layers_yielded 
-                    sub_layer_iter = PyStateDictLayer.get_layer_iterator(state_dict, start_id = current_start_id)
+                    sub_layer_iter = PyStateDictLayer.get_layer_iterator(
+                        state_dict, start_id=current_start_id, include_moe_experts=include_moe_experts)
                     for layer in sub_layer_iter:
                         num_layers_yielded += 1  # Increment the counter
                         yield layer
@@ -1485,7 +1512,9 @@ class ModelIterator:
             layer_iter = WWFlatFile.get_layer_iterator(config, start_id=start_id) 
              
         elif self.framework == FRAMEWORK.PYSTATEDICT_DIR:
-            layer_iter = PyStateDictDir.get_layer_iterator(model, start_id=start_id, layer_map=layer_map)
+            layer_iter = PyStateDictDir.get_layer_iterator(
+                model, start_id=start_id, layer_map=layer_map,
+                include_moe_experts=self.params.get("include_moe_experts", False))
 
             
         else:
@@ -2995,12 +3024,13 @@ class WeightWatcher:
     
         Wmats = ww_layer.Wmats
         n_comp = ww_layer.num_components
-        num_replicas = 1
-        # hack to improve random estimator if we don't have that many evals
+        # Keep one shuffle with the same number of eigenvalues as the observed ESD.
+        reference_evals = self.random_eigenvalues(Wmats, n_comp, 1, params)
+        rand_evals = reference_evals
         if n_comp < 100:
-            num_replicas = 5
-        
-        rand_evals = self.random_eigenvalues(Wmats, n_comp, num_replicas , params)
+            # The small-layer bulk fit pools five shuffles, including the reference.
+            extra_evals = self.random_eigenvalues(Wmats, n_comp, 4, params)
+            rand_evals = np.sort(np.concatenate((reference_evals, extra_evals)))
      
         ww_layer.rand_evals = rand_evals
         ww_layer.add_column("max_rand_eval", np.max(rand_evals))
@@ -3008,17 +3038,15 @@ class WeightWatcher:
         # measure distance between random and non-random esd
         #  https://medium.com/@sourcedexter/how-to-find-the-similarity-between-two-probability-distributions-using-python-a7546e90a08d
         evals = ww_layer.evals
-        if evals is not None and len(evals>0):
-            rand_evals = self.random_eigenvalues(Wmats, n_comp, 1 , params)
-
-            value = jensen_shannon_distance(evals, rand_evals)
+        if evals is not None and len(evals) > 0:
+            value = jensen_shannon_distance(evals, reference_evals)
             ww_layer.add_column("rand_distance", value)
             
             # should be very close to bulk_max / lambda_max
-            value = np.max(rand_evals)/np.max(evals)
+            value = np.max(reference_evals)/np.max(evals)
             ww_layer.add_column("ww_softrank", value)
 
-            value = np.max(evals)-np.max(rand_evals)
+            value = np.max(evals)-np.max(reference_evals)
             ww_layer.add_column("ww_maxdist", value)
 
         if params[PLOT]:
@@ -3400,7 +3428,8 @@ class WeightWatcher:
                 xmax=DEFAULT_XMAX,
                 base_model=None,
                 peft = DEFAULT_PEFT,
-                inverse = False
+                inverse = False,
+                include_moe_experts=False
                 ):
         """
         Analyze the weight matrices of a model.
@@ -3544,7 +3573,9 @@ class WeightWatcher:
             
         peft: set to True if using an PEFT / LORA fine-tuned model
         
-        inverse:  compute the inverse ESD 
+        inverse:  compute the inverse ESD
+        include_moe_experts: include ERGO-style packed expert, shared expert and router
+            projections in safetensors checkpoints, with one dense layer per matrix.
            
         """
         
@@ -3562,7 +3593,9 @@ class WeightWatcher:
         if ERG:
             detX = True
 
-        params=DEFAULT_PARAMS.copy()          
+        params=DEFAULT_PARAMS.copy()
+        if include_moe_experts:
+            params["include_moe_experts"] = True
         
         params[MIN_EVALS] = min_evals 
         params[MAX_EVALS] = max_evals
@@ -4701,7 +4734,7 @@ class WeightWatcher:
                 savefig=DEF_SAVE_DIR, ww2x=False, pool=True,
                 conv2d_fft=False,  fft=False, conv2d_norm=True, 
                 intra=False, channels=None, stacked=False,  start_ids=0,                 
-                base_model=None, peft=DEFAULT_PEFT):
+                base_model=None, peft=DEFAULT_PEFT, include_moe_experts=False):
         """
         Same as analyze() , but does not run the ESD or Power law fits
         
@@ -4722,6 +4755,8 @@ class WeightWatcher:
             pool=False
             
         params = DEFAULT_PARAMS.copy()
+        if include_moe_experts:
+            params["include_moe_experts"] = True
 
         params[MIN_EVALS] = min_evals 
         params[MAX_EVALS] = max_evals
@@ -6921,6 +6956,30 @@ class SafeTensorDict(dict):
         except Exception as e:
             logging.error(f"Error occurred while getting value for key")
             raise e
+
+    def moe_layers(self, layer_map, start_id):
+        """Discover ERGO projections from metadata without loading packed tensors."""
+        packed = (".feed_forward.up_proj", ".feed_forward.down_proj")
+        dense = (".feed_forward.shared_up_proj", ".feed_forward.shared_down_proj",
+                 ".feed_forward.gate_kernel")
+        handles = {}
+        for handle in self.handles:
+            for key in handle.keys():
+                if key.endswith(packed + dense):
+                    handles.setdefault(key, handle)
+
+        for key in layer_map:
+            if key not in handles:
+                continue
+            tensor_slice = handles[key].get_slice(key)
+            shape = tensor_slice.get_shape()
+            if key.endswith(packed) and len(shape) == 3:
+                for expert_id in range(shape[0]):
+                    yield SafeTensorProjection(start_id, key, tensor_slice, shape[1:], expert_id)
+                    start_id += 1
+            elif key.endswith(dense) and len(shape) == 2:
+                yield SafeTensorProjection(start_id, key, tensor_slice, shape)
+                start_id += 1
     
     def __getitem__(self, key):
         return self.get_value(key)

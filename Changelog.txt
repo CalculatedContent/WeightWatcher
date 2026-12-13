@@ -4,6 +4,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.1] - 2026-12-13
+
+Source release: [PR #406](https://github.com/CalculatedContent/WeightWatcher/pull/406). This version adds opt-in research estimators and is not a PyPI publication announcement.
+
+### Added
+
+- `pl_package="silverstein"`: experimental correlated-population covariance fit using the Silverstein companion Stieltjes equation. A 40-quantile Pareto population with a point-mass component is mapped into the empirical spectrum; `alpha` describes the fitted *population* law, not an independently established empirical spectral tail.
+- `pl_backend="cpu" | "jax_cpu" | "gpu" | "tpu" | "auto"` for Silverstein and Sharp MP joint fits. Optional JAX evaluates residuals and numerical Jacobians on the selected device; SciPy's optimizer and final diagnostics remain on the host. Explicit unavailable device requests fail rather than silently falling back to CPU.
+- For joint estimators with `ERG=True` or `detX=True`, `ERG_gap_old` and `ERG_gap_new`, plus their rank diagnostics. The existing `ERG_gap` denotes the new condition for the opt-in joint estimators; default MLE behavior is unchanged.
+- Extended regression tests for the generalized MP limit, covariance scaling, monotonic CDFs, finite correlated-Wishart spectra, population-exponent recovery, input validation, old/new ERG normalization, and device / float32 / float64 parity, including strict no-fallback checks.
+
+### Fixed
+
+- Copy the optional JAX residual back to writable NumPy memory before passing it to SciPy's robust least-squares solver, which modifies residual arrays in place.
+
+### Notes and limitations
+
+- `pl_package="ww"` remains the default; Sharp MP remains `pl_package="sharp_mp"`. Silverstein is opt-in and experimental.
+- A Silverstein-selected population rank is a proxy, **not** validated empirical ECS membership. The Silverstein `D` diagnostic is a full-spectrum CDF KS distance, whereas Sharp MP's conditional-tail KS concerns a different distributional question.
+- The 40-quantile population approximation is not a fitted finite or truncated Pareto. The Silverstein-specific ERG law is not independently derived, and calibrated goodness-of-fit p-values are not provided.
+- CI includes CPU and JAX-on-CPU testing. Actual native GPU/TPU validation requires configured hardware; support should not be interpreted as proof of hardware parity or acceleration.
+
 ## [0.9.0] - 2026-12-12
 
 Changes since 0.8.8 are in [PR #403](https://github.com/CalculatedContent/WeightWatcher/pull/403).

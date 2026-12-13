@@ -197,9 +197,12 @@ def test_old_and_new_erg_rank_gaps_are_scale_invariant(factor):
 @pytest.mark.parametrize("package", ["silverstein", "sharp_mp"])
 def test_public_fit_rejects_an_unavailable_explicit_accelerator(package, monkeypatch):
     """Requesting GPU must never silently run the CPU estimator."""
-    import jax
+    jax = pytest.importorskip("jax")
     monkeypatch.setattr(jax, "devices", lambda *args: [])
     x = quantile_spectrum()
     with pytest.raises(RuntimeError, match="No JAX device"):
-        from weightwatcher.WW_fit_backends import resolve_backend
-        resolve_backend("gpu")
+        if package == "silverstein":
+            fit_silverstein(x, (64, 128), backend="gpu")
+        else:
+            from weightwatcher.WW_sharp_mp import fit_sharp_mp
+            fit_sharp_mp(x, (64, 128), backend="gpu")

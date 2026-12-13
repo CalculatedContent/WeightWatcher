@@ -5,6 +5,15 @@ from . import remove_traps as remove_traps_ops
 from . import weightwatcher as wwcore
 from .trap_histograms import plot_layer_trap_weight_histogram
 
+
+def _original_trap_matrix(sigma, u, v, permuted_ids):
+    """Undo the entry shuffle on a whole mode. Its two factors cannot be unshuffled separately."""
+    shuffled = sigma * np.outer(u, v)
+    original = np.zeros_like(shuffled)
+    original.ravel()[permuted_ids] = shuffled.ravel()
+    return original
+
+
 def _lookup_layer_permuted_ids(layer_id, trap_state=None, permuted_ids=None):
     lid = int(layer_id)
     if isinstance(permuted_ids, dict):

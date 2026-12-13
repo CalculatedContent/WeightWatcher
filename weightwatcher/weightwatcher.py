@@ -3831,6 +3831,26 @@ class WeightWatcher:
 
         return (randomized_model, trap_state) if return_state else (randomized_model, permuted_ids)
 
+    def analyze_trap_robustness(self, model=None, layers=None, *, n_permutations=2,
+                                overlap_threshold=0.9, seed=None, return_matches=False,
+                                svd_method=FAST_SVD, start_ids=DEFAULT_START_ID,
+                                min_evals=DEFAULT_MIN_EVALS, max_evals=DEFAULT_MAX_EVALS,
+                                max_N=DEFAULT_MAX_N):
+        """Match all traps in original coordinates across independent entry shuffles.
+
+        Return a DataFrame per layer and permutation pair. With return_matches=True,
+        also return a table of individual matches and unmatched detections.
+        The threshold applies to the absolute cosines of the reconstructed matrix
+        and both of its leading singular vectors. Run and trap IDs start at one.
+        """
+        from . import trap_robustness
+        return trap_robustness.analyze_trap_robustness(
+            self, model=model, layers=layers, n_permutations=n_permutations,
+            overlap_threshold=overlap_threshold, seed=seed, return_matches=return_matches,
+            svd_method=svd_method, start_ids=start_ids, min_evals=min_evals,
+            max_evals=max_evals, max_N=max_N,
+        )
+
     def analyze_traps(self, model=None, layers=[],
                 min_evals=DEFAULT_MIN_EVALS, max_evals=DEFAULT_MAX_EVALS,
                 min_size=None, max_size=None, max_N=DEFAULT_MAX_N,
@@ -4278,8 +4298,8 @@ class WeightWatcher:
         u_perm = U_perm[:, trap_mode_index]
         v_perm = V_perm[:, trap_mode_index]
 
-        T_perm = sigma_perm * np.outer(u_perm, v_perm)
-        T_orig = unpermute_matrix(T_perm, p_ids)
+        from .trap_analysis import _original_trap_matrix
+        T_orig = _original_trap_matrix(sigma_perm, u_perm, v_perm, p_ids)
 
         top_5_mass = self._top_percent_abs_mass(T_orig, 5.0)
         top_10_mass = self._top_percent_abs_mass(T_orig, 10.0)

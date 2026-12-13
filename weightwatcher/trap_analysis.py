@@ -92,7 +92,10 @@ def _extract_mp_bulk_edges(layer_result=None, details=None, bulk_stats=None):
 
 
 def _build_trap_bulk_rows(layer_state, layer_rows, return_bulk_ids=False, bulk_only=False, trap_only=False, max_bulk_modes_per_layer=None, bulk_sampling_seed=None, bulk_sampling_strategy='all', allow_bulk_without_mp_edges=False):
-    trap_svd = [int(i) for i in layer_state.get('trap_mode_indices_0based', [])]
+    # Fresh layer state still holds raw SVD indices. Conversion to public
+    # one-based mode numbers happens after the rows are assembled.
+    trap_svd = [int(i) for i in layer_state.get('trap_mode_indices_0based',
+                                                layer_state.get('trap_mode_indices', []))]
     S = np.asarray(layer_state.get('S_perm', []), dtype=float)
     evals = S*S
     bulk_stats = layer_state.get('bulk_stats', {}) or {}
@@ -269,7 +272,8 @@ def analyze_traps(
 
             layer_params = dict(params)
             layer_params["_keep_trap_matrix"] = bool(params.get(wwcore.PLOT, False))
-            layer_params["return_artifacts"] = bool(return_artifacts)
+            # Bulk IDs need the current layer's SVD even for a DataFrame-only return.
+            layer_params["return_artifacts"] = bool(return_artifacts or return_bulk_ids)
             layer_params["already_randomized"] = bool(already_randomized)
             layer_perm_ids = _lookup_layer_permuted_ids(
                 ww_layer.layer_id, trap_state=trap_state, permuted_ids=permuted_ids
@@ -285,21 +289,29 @@ def analyze_traps(
             elif layer_perm_ids is not None:
                 layer_params["permuted_ids"] = layer_perm_ids
             layer_out = watcher.apply_analyze_traps(ww_layer, params=layer_params)
-            if return_artifacts:
+            if layer_params["return_artifacts"]:
                 layer_rows, layer_state = layer_out
                 if isinstance(layer_state, dict):
                     if layer_state.get("mp_bulk_max") is None and hasattr(ww_layer, "bulk_max"):
                         layer_state["mp_bulk_max"] = float(ww_layer.bulk_max) if ww_layer.bulk_max is not None else None
                     if layer_state.get("mp_bulk_min") is None and hasattr(ww_layer, "bulk_min"):
                         layer_state["mp_bulk_min"] = float(ww_layer.bulk_min) if ww_layer.bulk_min is not None else 0.0
-                if trap_state is None:
-                    trap_state = {"already_randomized": bool(already_randomized), "permuted_ids": {}, "layers": {}}
-                trap_state.setdefault("layers", {})[int(ww_layer.layer_id)] = layer_state
-                trap_state.setdefault("permuted_ids", {})[int(ww_layer.layer_id)] = layer_state.get("permuted_ids")
+                if return_artifacts:
+                    if trap_state is None:
+                        trap_state = {"already_randomized": bool(already_randomized), "permuted_ids": {}, "layers": {}}
+                    trap_state.setdefault("layers", {})[int(ww_layer.layer_id)] = layer_state
+                    trap_state.setdefault("permuted_ids", {})[int(ww_layer.layer_id)] = layer_state.get("permuted_ids")
             else:
                 layer_rows = layer_out
+                layer_state = {"layer_id": int(ww_layer.layer_id), "name": ww_layer.name,
+                               "longname": ww_layer.longname}
             if layer_rows or return_bulk_ids:
-                layer_rows = _build_trap_bulk_rows(layer_state if return_artifacts else {"layer_id": int(ww_layer.layer_id), "name": ww_layer.name, "longname": ww_layer.longname, "S_perm": np.array([]), "trap_mode_indices_0based": []}, layer_rows or [], return_bulk_ids=return_bulk_ids, bulk_only=bulk_only, trap_only=trap_only, max_bulk_modes_per_layer=max_bulk_modes_per_layer, bulk_sampling_seed=bulk_sampling_seed, bulk_sampling_strategy=bulk_sampling_strategy, allow_bulk_without_mp_edges=allow_bulk_without_mp_edges)
+                layer_rows = _build_trap_bulk_rows(
+                    layer_state, layer_rows or [], return_bulk_ids=return_bulk_ids,
+                    bulk_only=bulk_only, trap_only=trap_only, max_bulk_modes_per_layer=max_bulk_modes_per_layer,
+                    bulk_sampling_seed=bulk_sampling_seed, bulk_sampling_strategy=bulk_sampling_strategy,
+                    allow_bulk_without_mp_edges=allow_bulk_without_mp_edges)
+                del layer_state, layer_out
                 if params.get(wwcore.PLOT, False):
                     trap_infos = []
                     for row in layer_rows:

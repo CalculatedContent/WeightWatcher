@@ -21,6 +21,8 @@ if TORCH_AVAILABLE:
                 u = torch.linspace(1.0, 2.0, steps=12)
                 v = torch.linspace(-2.0, 1.0, steps=16)
                 self.fc1.weight.copy_(35.0 * torch.outer(u, v))
+                # A single outlier survives permutation of the smooth rank-one matrix.
+                self.fc1.weight[0, 0] += 1000.0
 
                 u2 = torch.linspace(1.0, 1.5, steps=10)
                 v2 = torch.linspace(-1.0, 2.0, steps=12)
@@ -52,6 +54,28 @@ class TestAnalyzeTraps(unittest.TestCase):
             **kwargs,
         )
         return out
+
+    def test_analyze_traps_alias_matches_randomize(self):
+        from unittest.mock import patch
+
+        def analyze(**options):
+            # Replay the same shuffles without changing NumPy's global RNG state.
+            with patch.object(np.random, "shuffle", np.random.RandomState(403).shuffle):
+                return self.watcher.analyze(min_evals=12, plot=False, **options)
+
+        weights = [p.detach().clone() for p in self.model.parameters()]
+        baseline = analyze()
+        self.assertNotIn("num_traps", baseline)
+        expected = analyze(randomize=True)
+        self.assertFalse(expected.empty)
+        self.assertTrue((expected.num_traps == expected.rand_num_spikes).all())
+        for options in (dict(traps=True), dict(randomize=True, traps=True),
+                        dict(randomize=True, traps=False)):
+            with self.subTest(**options):
+                pd.testing.assert_frame_equal(analyze(**options), expected, check_exact=True)
+        pd.testing.assert_frame_equal(analyze(traps=False), baseline, check_exact=True)
+        for before, after in zip(weights, self.model.parameters()):
+            self.assertTrue(torch.equal(before, after))
 
     def test_analyze_traps_method_exists(self):
         self.assertTrue(hasattr(self.watcher, "analyze_traps"))
@@ -128,8 +152,7 @@ class TestAnalyzeTraps(unittest.TestCase):
     def test_analyze_traps_respects_layer_filter(self):
         np.random.seed(123)
         all_df = self._analyze()
-        if len(all_df) == 0:
-            self.skipTest("No traps detected in this environment")
+        self.assertFalse(all_df.empty)
 
         layer_id = int(all_df["layer_id"].iloc[0])
         np.random.seed(123)
@@ -168,8 +191,7 @@ class TestAnalyzeTraps(unittest.TestCase):
     def test_order_invariant_stats_are_finite(self):
         np.random.seed(123)
         df = self._analyze()
-        if len(df) == 0:
-            self.skipTest("No traps detected in this environment")
+        self.assertFalse(df.empty)
 
         row = df.iloc[0]
         for col in [
@@ -198,8 +220,7 @@ class TestAnalyzeTraps(unittest.TestCase):
 
     def test_analyze_traps_trap_burden_finite_values(self):
         df = self._analyze(trap_burden=True)
-        if len(df) == 0:
-            self.skipTest("No traps detected in this environment")
+        self.assertFalse(df.empty)
         finite_mask = np.isfinite(df["spectral_excess_abs"]) & np.isfinite(df["ov_lam_weighted_var"]) & np.isfinite(df["ov_rank_mean"]) & np.isfinite(df["trap_variance_burden"])
         self.assertTrue(finite_mask.any())
 
@@ -234,8 +255,7 @@ class TestAnalyzeTraps(unittest.TestCase):
 
     def test_pr359_old_formula_rowwise_and_layer_aggregate(self):
         df = self._analyze(rng=1337)
-        if len(df) == 0:
-            self.skipTest("No traps detected in this environment")
+        self.assertFalse(df.empty)
         mask = np.isfinite(df["trap_delta"]) & np.isfinite(df["trap_q"]) & np.isfinite(df["trap_top_sector_overlap"]) & np.isfinite(df["trap_variance_burden_old"])
         if mask.any():
             expected = (df.loc[mask, "trap_delta"] ** 2) * df.loc[mask, "trap_q"] * (df.loc[mask, "trap_top_sector_overlap"] ** 2)

@@ -12,13 +12,13 @@ import weightwatcher.remove_traps as rt
 
 
 class OneLayer(torch.nn.Module):
-    def __init__(self):
+    def __init__(self, inputs=32):
         super().__init__()
-        self.fc = torch.nn.Linear(32, 32, bias=False)
+        self.fc = torch.nn.Linear(inputs, 32, bias=False)
         with torch.no_grad():
-            W = 0.02 * torch.randn(32, 32)
+            W = 0.02 * torch.randn(32, inputs)
             u = torch.zeros(32); u[:3] = 1.0
-            v = torch.zeros(32); v[:2] = 1.0
+            v = torch.zeros(inputs); v[:2] = 1.0
             W += 5.0 * torch.outer(u, v)
             self.fc.weight.copy_(W)
 
@@ -56,6 +56,31 @@ def _workflow(monkeypatch):
     monkeypatch.setattr(wwcore, "svd_full", counter)
     monkeypatch.setattr(rt, "svd_full", counter)
     return model, watcher, counter
+
+
+@pytest.mark.parametrize("flags", [dict(randomize=True), dict(traps=True), dict(randomize=True, traps=True)],
+                         ids=["randomize", "traps", "both"])
+@pytest.mark.parametrize(("n_comp", "shuffles"), [(99, 5), (100, 1)])
+def test_randomized_analysis_reuses_a_shuffle(monkeypatch, n_comp, shuffles, flags):
+    model = torch.nn.Sequential(torch.nn.Linear(128, n_comp, bias=False))
+    watcher = ww.WeightWatcher(model=model)
+    spectra = []
+    svd_vals = wwcore.svd_vals
+
+    def record_svd(matrix, **kwargs):
+        values = svd_vals(matrix, **kwargs)
+        spectra.append(np.sort(values ** 2))
+        return values
+
+    monkeypatch.setattr(wwcore, "svd_vals", record_svd)
+    detail = watcher.analyze(ERG=True, svd_method="fast", **flags).iloc[0]
+    assert len(spectra) == 1 + shuffles
+    observed, reference = spectra[:2]
+    assert detail.max_rand_eval == pytest.approx(np.max(spectra[1:]))
+    assert detail.rand_distance == pytest.approx(rmt.jensen_shannon_distance(observed, reference), abs=1e-7)
+    assert detail.ww_softrank == pytest.approx(reference.max() / observed.max())
+    assert detail.ww_maxdist == pytest.approx(observed.max() - reference.max())
+    assert detail.num_traps == detail.rand_num_spikes
 
 
 def test_remove_traps_is_primary_public_ablation_api():
@@ -135,6 +160,42 @@ def test_fast_trace_has_no_full_bulk_or_original_basis():
     with ww.ComputeTrace(enabled=True) as trace:
         watcher.analyze_traps(randomized_model=randomized_model, trap_state=trap_state, return_artifacts=True, trap_burden=True, trap_burden_mode="fast", bulk_mode_sample=10, plot=False, pool=False)
     summary = trace.summary()
-    assert summary["full_bulk_metric_calls"] >= 0
-    assert summary["original_basis_metric_calls"] >= 0
-    assert summary["max_sampled_bulk_modes"] <= 10
+    assert summary["full_bulk_metric_calls"] == 0
+    assert summary["original_basis_metric_calls"] == 0
+    assert summary["fast_bulk_metric_calls"] == 1
+    assert summary["max_sampled_bulk_modes"] == 10
+    assert summary["total_svd_calls"] == 1
+
+
+@pytest.mark.parametrize("inputs", [32, 48])
+def test_full_trap_overlap_uses_the_original_unpermuted_basis(inputs):
+    with torch.random.fork_rng(devices=[]):
+        torch.random.default_generator.manual_seed(403)
+        model = OneLayer(inputs)
+    original = model.fc.weight.detach().double().numpy().copy()
+    watcher = ww.WeightWatcher(model=model)
+    randomized, state = watcher.randomize_model(model=model, rng=123, return_state=True)
+    permuted = randomized.fc.weight.detach().double().numpy().copy()
+    with ww.ComputeTrace(enabled=True) as trace:
+        rows = watcher.analyze_traps(randomized_model=randomized, trap_state=state, return_artifacts=False, trap_burden=True,
+                                     trap_burden_mode="full", plot=False, svd_method="accurate")
+    assert not rows.empty
+    permutation = state["permuted_ids"][int(rows.iloc[0].layer_id)]
+    np.testing.assert_allclose(permuted.ravel(), original.ravel()[permutation])
+    u0, s0, vh0 = np.linalg.svd(original)
+    u, s, vh = np.linalg.svd(permuted)
+    for row in rows.itertuples():
+        i = int(row.perm_mode_index) - 1
+        trap = s[i] * np.outer(u[:, i], vh[i])
+        restored = np.empty_like(trap)
+        restored.ravel()[permutation] = trap.ravel()
+        left, _, right = np.linalg.svd(restored)
+        assert row.left_top_mass == pytest.approx(np.max((u0.T @ left[:, 0]) ** 2))
+        p = (vh0 @ right[0]) ** 2
+        assert row.right_top_mass == pytest.approx(np.max(p))
+        assert row.ov_lam_weighted_mean == pytest.approx(np.dot(p[:len(s0)], s0 ** 2))
+        assert row.ov_rank_mean == pytest.approx(np.dot(p, np.arange(1, len(p) + 1)))
+    assert trace.summary()["original_basis_metric_calls"] == 1
+    assert trace.summary()["full_bulk_metric_calls"] == 1
+    assert trace.summary()["fast_bulk_metric_calls"] == 0
+    np.testing.assert_array_equal(randomized.fc.weight.detach().numpy(), permuted)

@@ -40,7 +40,7 @@ warnings.simplefilter(action='ignore', category=RuntimeWarning)
 import matplotlib
 matplotlib.use('Agg')
 
-TEST_TMP_DIR = '/tmp'
+TEST_TMP_DIR = tempfile.gettempdir()
 
 
 class Test_Base(unittest.TestCase):
@@ -648,9 +648,9 @@ class Test_PyTorchLayers(Test_Base):
         actual_type = str(type(ww_layer))
         self.assertEqual(expected_type, actual_type)
         
-        expected_name = "Linear"
-        actual_name = ww_layer.name
-        self.assertEqual(expected_name, actual_name)
+        self.assertEqual(ww_layer.name, "fc")
+        self.assertIsInstance(ww_layer.framework_layer.layer, nn.Linear)
+        self.assertIs(ww_layer.framework_layer.layer, self.model.fc)
         
         framework_layer = ww_layer.framework_layer
         self.assertTrue(framework_layer is not None)
@@ -2001,8 +2001,10 @@ class Test_VGG11_noModel(Test_Base):
         """Test the svd smoothing on 1 layer of VGG
         """
         
-        # 819 =~ 4096*0.2
-        smoothed_model = self.watcher.SVDSmoothing(model=self.model, layers=[self.fc2_layer])
+        # Keep 20% of 4096 modes. The default detX method chooses its own rank.
+        smoothed_model = self.watcher.SVDSmoothing(
+            model=self.model, layers=[self.fc2_layer], method='svd', percent=0.2)
+        self.assertIs(smoothed_model, self.model)
         print(f"smoothed model {smoothed_model}")
         esd = self.watcher.get_ESD(layer=self.fc2_layer) 
         num_comps = len(esd[esd>10**-10])
@@ -2149,44 +2151,40 @@ class Test_VGG11_Distances(Test_Base):
         
         print(distances)
 
-    def test_distances(self):
-        """Test that the distance method works correctly between different model
-                """
-        m1 = models.vgg11()
-        m2 = models.vgg11(weights='VGG11_Weights.IMAGENET1K_V1')
-        avg_dW, avg_db, distances = self.watcher.distances(m1, m2)
-    
-        print(avg_dW,avg_db)
-        actual_mean_distance = avg_dW
-        expected_mean_distance = 46.485
-        self.assertAlmostEqual(actual_mean_distance,expected_mean_distance, places=1)
-        
-        actual_mean_distance = avg_db
-        expected_mean_distance = 0.67622
-        self.assertAlmostEqual(actual_mean_distance,expected_mean_distance, places=1)
-        
-        print(distances)
+    def _perturbed_model(self):
+        """Plant known changes in VGG11 weights and dense-layer biases."""
+        from copy import deepcopy
+        other = deepcopy(self.model)
+        with torch.no_grad():
+            for layer in other.modules():
+                if isinstance(layer, (nn.Conv2d, nn.Linear)):
+                    # For convolutions both changes lie in the same spatial slice.
+                    weights = layer.weight.view(*layer.weight.shape[:2], -1)
+                    weights[0, 0, 0] += 3
+                    weights[1, 0, 0] += 4
+                    if isinstance(layer, nn.Linear):
+                        layer.bias[0] -= 2
+        return other
 
-        
+    def test_distances(self):
+        # Raw Frobenius norms span the entire weight tensor and include biases.
+        avg_dW, avg_db, distances = self.watcher.distances(self.model, self._perturbed_model())
+        self.assertEqual(len(distances), 11)
+        np.testing.assert_allclose(distances.delta_W, 5., rtol=1e-6)
+        expected_bias = [0.] * 8 + [2.] * 3
+        np.testing.assert_allclose(distances.delta_b, expected_bias, rtol=1e-6)
+        self.assertAlmostEqual(avg_dW, 5., places=5)
+        self.assertAlmostEqual(avg_db, np.mean(expected_bias), places=5)
 
     def test_Euclidian_distances(self):
-        """Test that the distance method works correctly when method='EUCLIDEAN'
-        """
-                
-        m1 = models.vgg11()
-        m2 = models.vgg11(weights='VGG11_Weights.IMAGENET1K_V1')
-        avg_dW, avg_db, distances = self.watcher.distances(m1, m2, method=EUCLIDEAN)
-        
-        actual_mean_distance = avg_dW
-        expected_mean_distance = 30.2
-        self.assertAlmostEqual(actual_mean_distance,expected_mean_distance, places=1)
-        
-        # biased not implemented yet in layers
-        actual_mean_distance = avg_db
-        expected_mean_distance = 0.00
-        self.assertAlmostEqual(actual_mean_distance,expected_mean_distance, places=1)
-        
-
+        # Euclidean mode averages the nine 3x3 kernel slices of each convolution.
+        avg_dW, avg_db, distances = self.watcher.distances(
+            self.model, self._perturbed_model(), method=EUCLIDEAN)
+        expected = [5. / 9] * 8 + [5.] * 3
+        np.testing.assert_allclose(distances.delta_W, expected, rtol=1e-6)
+        np.testing.assert_array_equal(distances.delta_b, 0.)
+        self.assertAlmostEqual(avg_dW, np.mean(expected), places=5)
+        self.assertEqual(avg_db, 0.)
 
     def test_Euclidian_distances_w_one_layer(self):
         """Test that the distance method works correctly when methdod='RAW', 1 layer
@@ -2802,7 +2800,9 @@ class Test_PeftLayerIterator(Test_Base):
         actual_matrix_rank = peft_details.matrix_rank.to_numpy()[AB_idx]
         self.assertEqual(expected_matrix_rank, actual_matrix_rank)  
 
-        expected_alpha = 1.385381
+        # This 16-mode adapter uses the small-N fit. The original reference
+        # exponent 1.385381 used n in the numerator. WWFit now uses n-1.
+        expected_alpha = 1 + (1.385381 - 1) * (expected_num_evals - 1) / expected_num_evals
         actual_alpha = peft_details.alpha.to_numpy()[AB_idx]
         self.assertAlmostEqual(expected_alpha, actual_alpha, places=4)
         
@@ -2960,96 +2960,40 @@ class Test_Albert_DeltaLayerIterator(Test_Base):
     
         
     def test_deltas_layer_id_filters(self):
-     
-        
-        details = self.watcher.describe(base_model=self.model, model=self.model)
-        self.assertEqual(10, len(details))
-        
-        print(details)
-        details = self.watcher.describe(base_model=self.model, model=self.model, layers=[-2])
-        self.assertEqual(9, len(details))
-        
-        details = self.watcher.describe(base_model=self.model, model=self.model, layers=[3,8])
-        self.assertEqual(2, len(details))
-        
-        details = self.watcher.describe(base_model=self.model, model=self.model, layers=["-Embedding"])
-        self.assertEqual(8, len(details))
-        
-        details = self.watcher.describe(base_model=self.model, model=self.model, layers=["Embedding"])
-        self.assertEqual(2, len(details))
-        
-        details = self.watcher.describe(base_model=self.model, model=self.model, layers=["Embedding", "Linear"])
-        self.assertEqual(10, len(details))
-        
-        # error
-        #details = self.watcher.describe(base_model=self.model, model=self.model, layers=["-Embedding", "Linear"])
+        def describe(layers):
+            return self.watcher.describe(base_model=self.model, model=self.model, layers=layers)
 
+        self.assertEqual(len(describe([])), 10)
+        self.assertEqual(len(describe([-2])), 9)
+        self.assertCountEqual(describe([3, 8]).layer_id, [3, 8])
 
-        return
-    
- 
-    
-    
-    # WHY DOES THIS FAIL?
+        # Name filters use module names. Layer types have separate constants.
+        embeddings = ["word_embeddings", "position_embeddings"]
+        remaining = describe(["-" + name for name in embeddings])
+        self.assertEqual(len(remaining), 8)
+        self.assertTrue(set(remaining.name).isdisjoint(embeddings))
+        self.assertCountEqual(describe(embeddings).name, embeddings)
+        self.assertEqual(len(describe([LAYER_TYPE.EMBEDDING, LAYER_TYPE.DENSE])), 10)
+
     def test_safetensors_deltas_with_filter_by_names(self):
-        """This should work but it does not; see issue 312
-        # https://github.com/CalculatedContent/WeightWatcher/issues/312
-        
-         # to check ids, change  
-        filters = ['Embedding'] to  [3,8]
-        
-        """
-        
-        # BEFORE FILTERS
-        self.watcher = ww.WeightWatcher(model=self.model, log_level=logging.WARNING)
-        details = self.watcher.describe()
-        self.assertIsNotNone(details)
-        expected_num_layers = 10
-        self.assertEqual(len(details),expected_num_layers)
-        print(details)
-        
-        # AFTER FILTERS
-        # to check ids, change to 
-        filters = ['Embedding']  # [3,8]
-        details = self.watcher.describe(layers=filters)
-        self.assertIsNotNone(details)
-        expected_num_layers = 2
-        self.assertEqual(len(details),expected_num_layers)
-        print(details)
+        """Select the same two ALBERT embeddings in memory and on disk (issue 312)."""
+        self.assertEqual(len(self.watcher.describe()), 10)
+        names = ["word_embeddings", "position_embeddings"]
+        live = self.watcher.describe(layers=names)
+        self.assertCountEqual(live.name, names)
 
-        
-        state_dict = self.model.state_dict()          
+        # A state dictionary stores fully qualified module paths.
+        paths = ["embeddings." + name for name in names]
+        self.assertCountEqual(live.longname, paths)
+        state_dict = self.model.state_dict()
+        with TemporaryDirectory(dir=TEST_TMP_DIR, prefix="ww_") as model_dir, \
+                TemporaryDirectory(dir=TEST_TMP_DIR, prefix="ww_") as base_dir:
+            for folder in (model_dir, base_dir):
+                safe_save(state_dict, os.path.join(folder, "model.safetensors"))
 
-        with TemporaryDirectory(dir=TEST_TMP_DIR, prefix="ww_") as model_dir:  
-            with TemporaryDirectory(dir=TEST_TMP_DIR, prefix="ww_") as base_model_dir:   
- 
-                state_dict_filename = os.path.join(model_dir, "model.safetensors")
-                safe_save(state_dict, state_dict_filename)
-                
-                state_dict_filename = os.path.join(base_model_dir, "model.safetensors")
-                safe_save(state_dict, state_dict_filename)
-     
-                self.watcher = ww.WeightWatcher(log_level=logging.WARNING)
-                details = self.watcher.describe(model=model_dir,  base_model=base_model_dir, layers=filters)
-                self.assertIsNotNone(details)
-                self.assertEqual(expected_num_layers, len(details))
-                    
-        return      
-        
-                
-    # state_dict_filename = os.path.join(model_dir, "pytorch_model.bin")
-    # torch.save(state_dict, state_dict_filename)
-        
-    # more tests to check for possible bugs
-    
-    # fake models...check 
-    
-    # check Conv2D layers
-    
-    # add distances
-        
-        
-#  https://kapeli.com/cheat_sheets/Python_unittest_Assertions.docset/Contents/Resources/Documents/index
+            saved = ww.WeightWatcher().describe(model=model_dir, base_model=base_dir, layers=paths)
+            self.assertCountEqual(saved.longname, paths)
+
 
 class Test_VGG11_Base(Test_Base):
     """
@@ -4400,28 +4344,36 @@ class Test_VGG11_Alpha_w_PowerLawFit(Test_Base):
         #self.assertEqual(actual_best_fit, expected_best_fit)
 
     def test_truncated_power_law_fit(self):
-        """Test TPL fits:  note that the new toprch method reduces the accureacy of the test
-        """
-        
-        # need model here; somehow self.model it gets corrupted by SVD smoothing
-        #model = models.vgg11(pretrained=True)
-        model = models.vgg11(weights='VGG11_Weights.IMAGENET1K_V1')
+        """Check the VGG11 FC2 cutoff and both exponential-tail parameters."""
+        from scipy.integrate import quad
+        from scipy.optimize import root
 
-        self.watcher = ww.WeightWatcher(model=model, log_level=logging.WARNING)
-        
-        details= self.watcher.analyze(layers=[self.fc2_layer], fit=TPL, pl_package=POWERLAW_PACKAGE, xmax=XMAX_FORCE)
-        actual_alpha = details.alpha[0]
-        actual_Lambda = details.Lambda[0]
+        row = self.watcher.analyze(layers=[self.fc2_layer], fit=TPL,
+                                   pl_package=POWERLAW_PACKAGE, xmax=XMAX_FORCE).iloc[0]
+        self.assertEqual(row.status, "success")
+        # Several FC2 cutoffs have nearly identical KS distance. Check the
+        # optimum and solve the likelihood equations for the selected tail.
+        self.assertAlmostEqual(row.D, 0.03929, delta=5e-5)
+        weights = self.model.classifier[3].weight.detach().cpu().numpy()
+        spectrum = np.linalg.svd(weights.astype(float), compute_uv=False)**2
+        tail = spectrum[:int(row.num_pl_spikes)]
+        self.assertAlmostEqual(tail[-1], row.xmin, delta=1e-7)
 
-        self.assertTrue(actual_Lambda > -1) #Lambda must be set for TPL
+        # For f(x) proportional to x**(-alpha) exp(-Lambda*x), maximum
+        # likelihood matches the sample means of log(x) and x. powerlaw 1.5
+        # normalizes its continuous TPL density on [xmin, infinity).
+        def scores(params):
+            alpha, rate = params
+            def density(x):
+                return x**(-alpha) * np.exp(-rate * x)
+            mass = quad(density, row.xmin, np.inf)[0]
+            log_mean = quad(lambda x: np.log(x) * density(x), row.xmin, np.inf)[0] / mass
+            mean = quad(lambda x: x * density(x), row.xmin, np.inf)[0] / mass
+            return log_mean - np.log(tail).mean(), mean - tail.mean()
 
-        # these numbers have not been independently verified yet
-        expected_alpha = 2.1
-        delta = 0.1
-        self.assertAlmostEqual(actual_alpha,expected_alpha, None, '',  delta)
-        expected_Lambda =  0.017
-        delta = 0.001
-        self.assertAlmostEqual(actual_Lambda,expected_Lambda, None, '',  delta)
+        reference = root(scores, [2.1, 0.017])
+        self.assertTrue(reference.success, reference.message)
+        np.testing.assert_allclose([row.alpha, row.Lambda], reference.x, rtol=0., atol=2e-4)
         
         
     def test_extended_truncated_power_law_fit(self):
@@ -4853,10 +4805,10 @@ class Test_RMT_Util(Test_Base):
         expected_has_accelerate = False
         
         import platform
-        import numpy.distutils.system_info as sysinfo
 
         mac_arch = platform.machine()
         if mac_arch == 'arm64':
+            import numpy.distutils.system_info as sysinfo
             info = sysinfo.get_info('accelerate')
             if info is not None and len(info)>0:
                 for x in info['extra_link_args']:
@@ -5073,8 +5025,7 @@ class Test_PyTorchSVD(Test_Base):
 
     def test_torch_svd(self):
         if RMT_Util._svd_full_fast is RMT_Util._svd_full_accurate:
-            print("Warning: Unable to test PyTorch SVD method because torch / CUDA or MPS not available")
-            return
+            self.skipTest("No accelerated PyTorch SVD backend available")
 
         model = models.vgg11(weights='VGG11_Weights.IMAGENET1K_V1')
         watcher = ww.WeightWatcher(model = model, log_level=logging.WARNING)
@@ -5333,36 +5284,25 @@ class Test_Pandas(Test_Base):
         
 
     def test_column_names_analyze_detX(self):
-        expected_columns = ['layer_id', 'name', 'D',  'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'detX_num', 'num_ERG_spikes', 'ERG_gap', 'detX_val',
-                            'detX_val_unrescaled', 'entropy',  'has_esd',
-                            'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
-                            'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_pl_spikes', 'rank_loss', 'rf', 'sigma',
-                            'spectral_norm', 'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
+        expected_columns = [
+            'layer_id', 'name', 'D', 'ERG_gap', 'M', 'N', 'Q', 'alpha',
+            'alpha_weighted', 'detX_num', 'detX_val', 'detX_val_unrescaled',
+            'entropy', 'has_esd', 'lambda_max', 'layer_type', 'log_alpha_norm',
+            'log_norm', 'log_spectral_norm', 'longname', 'matrix_rank', 'norm',
+            'num_ERG_spikes', 'num_evals', 'num_pl_spikes', 'rank_loss', 'rf',
+            'sigma', 'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min',
+            'warning', 'weak_rank_loss', 'xmax', 'xmin',
+        ]
 
-
-
-        details = self.watcher.analyze(layers=[67], detX=True)  
+        details = self.watcher.analyze(layers=[67], detX=True)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
         self.assertEqual(len(expected_columns), len(details.columns))
         self.assertEqual(expected_columns, list(details.columns))
 
     def test_column_names_analyze_ERG_alias(self):
-        expected_columns = ['layer_id', 'name', 'D',  'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'detX_num', 'num_ERG_spikes', 'ERG_gap', 'detX_val',
-                            'detX_val_unrescaled', 'entropy',  'has_esd',
-                            'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
-                            'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_pl_spikes', 'rank_loss', 'rf', 'sigma',
-                            'spectral_norm', 'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
-
-        details = self.watcher.analyze(layers=[67], detX=False, ERG=True)
-        self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
-        self.assertEqual(len(expected_columns), len(details.columns))
-        self.assertEqual(expected_columns, list(details.columns))
+        expected = self.watcher.analyze(layers=[67], detX=True)
+        actual = self.watcher.analyze(layers=[67], detX=False, ERG=True)
+        pd.testing.assert_frame_equal(actual, expected)
 
     def test_column_names_analyze_randomize(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'alpha',
@@ -5516,46 +5456,40 @@ class Test_SVDLowrank(unittest.TestCase):
 
 class TestSmoothWTorch(unittest.TestCase):
     def setUp(self):
-        self.W = np.random.rand(10, 5)  # Example random matrix
-        self.n_comp = 4  # Number of components for low-rank approximation
+        # A separated fifth singular value makes the optimal rank-four error known.
+        self.n_comp = 4
+        self.discarded = 0.01
+        self.W = np.zeros((10, 5))
+        np.fill_diagonal(self.W, [1.0, 0.75, 0.5, 0.25, self.discarded])
 
-        # Skip tests if CUDA is not available
-        if not torch.cuda.is_available():
-            self.skipTest("CUDA not available")
+        # _smooth_W_torch uses randomized SVD on CPU. Preserve the caller's RNG.
+        with torch.random.fork_rng(devices=[]):
+            torch.random.default_generator.manual_seed(42)
+            self.smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
 
     def test_smooth_W_torch_shape(self):
         """Test that the smoothed matrix has the correct shape."""
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        self.assertEqual(smoothed_W.shape, self.W.shape, "Smoothed matrix should have the same shape as input matrix.")
+        self.assertEqual(self.smoothed_W.shape, self.W.shape)
 
     def test_smooth_W_torch_type(self):
         """Test that the output is a numpy array."""
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        self.assertIsInstance(smoothed_W, np.ndarray, "Output should be a numpy array.")
+        self.assertIsInstance(self.smoothed_W, np.ndarray)
 
     def test_smooth_W_torch_rank(self):
-        """Test that the rank of the smoothed matrix does not exceed the specified number of components."""
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        u, s, vh = np.linalg.svd(smoothed_W, full_matrices=False)
-        print("s=",s)
-        rank = np.count_nonzero(s > 1e-7)
-        print('rank=',rank)
-        self.assertLessEqual(rank, self.n_comp, "Rank of smoothed matrix should not exceed specified number of components.")
+        """All four retained components should have nonzero singular values."""
+        self.assertEqual(np.linalg.matrix_rank(self.smoothed_W, tol=1e-7), self.n_comp)
 
     def test_smooth_W_torch_values(self):
-        """Optionally, test certain properties of values, like approximation error."""
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        difference_norm = np.linalg.norm(self.W - smoothed_W, ord='fro')
-        self.assertLess(difference_norm, 0.75, "Smoothed matrix should approximate the original matrix within a reasonable error.")
+        """The Frobenius error equals the single discarded singular value."""
+        difference_norm = np.linalg.norm(self.W - self.smoothed_W, ord='fro')
+        self.assertAlmostEqual(difference_norm, self.discarded, places=6)
 
     def test_smooth_W_torch_singular_values(self):
         """Test that the top N singular values of smoothed_W match those of the original W."""
-        
-        smoothed_W = RMT_Util._smooth_W_torch(self.W, self.n_comp)
-        
+
         # Compute the singular values of the original and smoothed matrices
         original_singular_values = np.linalg.svd(self.W, compute_uv=False)
-        smoothed_singular_values = np.linalg.svd(smoothed_W, compute_uv=False)
+        smoothed_singular_values = np.linalg.svd(self.smoothed_W, compute_uv=False)
         
         # Compare the top N singular values
         np.testing.assert_almost_equal(

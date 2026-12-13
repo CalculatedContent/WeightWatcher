@@ -29,6 +29,7 @@ import matplotlib.pyplot as plt
 from copy import deepcopy
 import importlib
 import numbers
+from collections.abc import Mapping
 import hashlib
 
 import safetensors
@@ -63,6 +64,26 @@ mpl_logger.setLevel(logging.WARNING)
 
 def _is_empty_string(value):
     return value is None or (isinstance(value, str) and len(value.strip()) == 0)
+
+
+def _vector_thresholds(thresholds):
+    """Validate per-side entropy cutoffs before fitting any layers."""
+    if thresholds is None:
+        return {}
+    if not isinstance(thresholds, Mapping) or any(
+            side not in ('u', 'v') or isinstance(value, bool)
+            or not isinstance(value, numbers.Real) or not np.isfinite(value) or value < 0
+            for side, value in thresholds.items()):
+        raise ValueError("vector_entropy_thresholds must map 'u' and/or 'v' to finite nonnegative values")
+    return dict(thresholds)
+
+
+def _mode_entropy(vector):
+    """Keep SVD roundoff from filling histogram bins for a constant magnitude."""
+    magnitude = np.abs(vector)
+    if np.ptp(magnitude) <= 32 * np.finfo(magnitude.dtype).eps * magnitude.max():
+        return 0.0
+    return discrete_entropy(vector)
 
 
 
@@ -441,7 +462,7 @@ class PyStateDictLayer(FrameworkLayer):
 
     
     @staticmethod                  
-    def get_layer_iterator(model_state_dict, start_id=1, layer_map=None):
+    def get_layer_iterator(model_state_dict, start_id=1, layer_map=None, include_moe_experts=False):
         
         from copy import deepcopy
         """model is just a dict, but we need the name of the dict
@@ -458,7 +479,8 @@ class PyStateDictLayer(FrameworkLayer):
                
             has_weight = any(key.endswith(".weight") for key in layer_map)
             if not has_weight:
-                layer_names = [f"{x}.weight" for x in layer_map]
+                # A packed-only shard has raw tensor keys, not layer prefixes.
+                layer_names = [f"{x}.weight" for x in layer_map if f"{x}.weight" in model_state_dict]
             else:
                 layer_names = layer_map
                  
@@ -490,6 +512,9 @@ class PyStateDictLayer(FrameworkLayer):
 
                         layer_id += 1 # because we always start at 1 , we increment this after, not before
                         yield the_layer
+
+            if include_moe_experts:
+                yield from model_state_dict.moe_layers(layer_map, layer_id)
 
         return layer_iter_(model_state_dict, layer_map)
     
@@ -533,6 +558,27 @@ class PyStateDictLayer(FrameworkLayer):
 
         
       
+class SafeTensorProjection(FrameworkLayer):
+    """A dense projection read from a safetensors tensor or one expert slice."""
+
+    def __init__(self, layer_id, key, tensor_slice, shape, expert_id=None):
+        name = key if expert_id is None else f"{key}.expert_{expert_id:03d}"
+        super().__init__(key, layer_id, name, longname=name, the_type=LAYER_TYPE.DENSE,
+                         framework=FRAMEWORK.PYSTATEDICT, channels=CHANNELS.LAST, lazy=True)
+        self.tensor_slice = tensor_slice
+        self.expert_id = expert_id
+        self.M, self.N = sorted(shape)
+        self.rf = 1
+        self.has_weights = True
+
+    def get_weights_and_biases(self):
+        weights = self.tensor_slice[:] if self.expert_id is None else self.tensor_slice[self.expert_id]
+        return True, torch_T_to_np(weights), False, None
+
+    def replace_layer_weights(self, W, B=None):
+        raise NotImplementedError("Safetensors expert projections are read-only")
+
+
 class PyStateDictDir(PyStateDictLayer):
     """Class that reads a list of pyStateDict .bin files (or .safetensors) 
     specified by the directory
@@ -573,7 +619,9 @@ class PyStateDictDir(PyStateDictLayer):
         layer_map = []
 
         layer_map_filename = None
-        filenames = glob.glob(fileglob.replace("safetensors", "layer_map"))
+        # Only replace the extension. The model directory may contain "safetensors".
+        prefix = fileglob.rsplit("safetensors", 1)[0]
+        filenames = glob.glob(prefix + "layer_map")
         if len(filenames)==1:
             layer_map_filename = filenames[0]
         elif len(filenames)>1:
@@ -581,7 +629,7 @@ class PyStateDictDir(PyStateDictLayer):
             
         weight_map = []
         weight_map_filename = None
-        filenames = glob.glob(fileglob.replace("safetensors", ".safetensors.index.json"))
+        filenames = glob.glob(prefix + ".safetensors.index.json")
         if len(filenames)==1:
             weight_map_filename = filenames[0]
         elif len(filenames)>1:
@@ -641,7 +689,7 @@ class PyStateDictDir(PyStateDictLayer):
     
     
     @staticmethod
-    def get_layer_iterator(model_dir, start_id=1, layer_map=None):
+    def get_layer_iterator(model_dir, start_id=1, layer_map=None, include_moe_experts=False):
         # TODO:  if layer_map is set, use this ordered
         # TODO:  find layer in the list of layers provided, skip if layer not found
         #        notice: we could use layer_map from the other model
@@ -678,27 +726,33 @@ class PyStateDictDir(PyStateDictLayer):
                 safetensors_dict = SafeTensorDict(fileglob)
                             
                 current_start_id += num_layers_yielded 
-                sub_layer_iter = PyStateDictLayer.get_layer_iterator(safetensors_dict, start_id = current_start_id, layer_map=layer_map)
+                sub_layer_iter = PyStateDictLayer.get_layer_iterator(
+                    safetensors_dict, start_id=current_start_id, layer_map=layer_map,
+                    include_moe_experts=include_moe_experts)
                 for layer in sub_layer_iter:
                     num_layers_yielded += 1  # Increment the counter
                     yield layer
                         
             
             elif (layer_map is None or len(layer_map)==0) and format==MODEL_FILE_FORMATS.SAFETENSORS:
-                for state_dict_filename in sorted(glob.glob(fileglob)):
+                filenames = sorted(glob.glob(fileglob))
+                next_expert_id = start_id
+                for state_dict_filename in filenames:
                     logger.info(f"loading {state_dict_filename}")
                     state_dict = SafeTensorDict(state_dict_filename)
-                    #with safe_open(state_dict_filename, framework="pt", device='cpu') as f:
-                    #    for layer_name in f.keys():
-                    #        state_dict[layer_name] = f.get_tensor(layer_name)
-                    #logger.info(f"Read safetensors file: {state_dict_filename}, len={len(state_dict)}")
-
-                    # Yield individual layers
-                    current_start_id += num_layers_yielded 
-                    sub_layer_iter = PyStateDictLayer.get_layer_iterator(state_dict, start_id = current_start_id)
-                    for layer in sub_layer_iter:
-                        num_layers_yielded += 1  # Increment the counter
+                    # Keep the existing ordinary IDs across all shards.
+                    current_start_id += num_layers_yielded
+                    for layer in PyStateDictLayer.get_layer_iterator(state_dict, start_id=current_start_id):
+                        num_layers_yielded += 1
+                        next_expert_id = layer.layer_id + 1
                         yield layer
+                if include_moe_experts:
+                    # Reopen one shard at a time, without retaining every file handle.
+                    for filename in filenames:
+                        state_dict = SafeTensorDict(filename)
+                        for layer in state_dict.moe_layers(state_dict.keys(), next_expert_id):
+                            next_expert_id += 1
+                            yield layer
                         
             else:  # format is PYTORCH BIN 
                 fileglob = f"{model_dir}/*model*bin"
@@ -1485,7 +1539,9 @@ class ModelIterator:
             layer_iter = WWFlatFile.get_layer_iterator(config, start_id=start_id) 
              
         elif self.framework == FRAMEWORK.PYSTATEDICT_DIR:
-            layer_iter = PyStateDictDir.get_layer_iterator(model, start_id=start_id, layer_map=layer_map)
+            layer_iter = PyStateDictDir.get_layer_iterator(
+                model, start_id=start_id, layer_map=layer_map,
+                include_moe_experts=self.params.get("include_moe_experts", False))
 
             
         else:
@@ -1644,11 +1700,21 @@ class WWLayerIterator(ModelIterator):
                     is_supported = self.layer_supported(curr_layer)
                 if not is_skipped and is_supported:
                     logger.debug(f"creating lazy layer {curr_layer.layer_id}")
-                    ww_layer = WWLayer(curr_layer, layer_id=curr_layer.layer_id, params=self.params)
+                    metadata_only = (isinstance(curr_layer, SafeTensorProjection)
+                                     and self.params.get("describe_moe_metadata", False))
+                    ww_layer = WWLayer(curr_layer, layer_id=curr_layer.layer_id, params=self.params,
+                                       make_weights=not metadata_only)
+                    if metadata_only:
+                        ww_layer.M, ww_layer.N = curr_layer.M, curr_layer.N
+                        ww_layer.num_components = curr_layer.M
+                        ww_layer.has_weights = True
                     ww_layer.skipped = False
                 else:
                     logger.debug(f"skipping lazy layer {curr_layer.layer_id}")
-            else:     
+            else:
+                # Avoid allocating the padded FFT grid for excluded convolutions.
+                if self.params.get(CONV2D_FFT) and self.apply_filters(curr_layer):
+                    continue
                 ww_layer = WWLayer(curr_layer, layer_id=curr_layer.layer_id, params=self.params)
                 is_skipped = self.apply_filters(ww_layer)
                 is_supported = self.layer_supported(ww_layer)
@@ -2823,8 +2889,8 @@ class WeightWatcher:
             logger.debug("Running {} SVD:  W.shape={}  n_comp = {}".format(params[SVD_METHOD], W.shape, n_comp))
             
             # if peft, need to use Truncated SVD
-            if (params[PEFT] and n_comp < M) or (n_comp < M):
-                sv = svd_values(W, k=n_comp)
+            if n_comp < M:
+                sv = svd_values(W, k=n_comp, method=params[SVD_METHOD])
                 sv = sv.flatten()
                 sv = np.sort(sv)
             else:
@@ -2995,12 +3061,13 @@ class WeightWatcher:
     
         Wmats = ww_layer.Wmats
         n_comp = ww_layer.num_components
-        num_replicas = 1
-        # hack to improve random estimator if we don't have that many evals
+        # Keep one shuffle with the same number of eigenvalues as the observed ESD.
+        reference_evals = self.random_eigenvalues(Wmats, n_comp, 1, params)
+        rand_evals = reference_evals
         if n_comp < 100:
-            num_replicas = 5
-        
-        rand_evals = self.random_eigenvalues(Wmats, n_comp, num_replicas , params)
+            # The small-layer bulk fit pools five shuffles, including the reference.
+            extra_evals = self.random_eigenvalues(Wmats, n_comp, 4, params)
+            rand_evals = np.sort(np.concatenate((reference_evals, extra_evals)))
      
         ww_layer.rand_evals = rand_evals
         ww_layer.add_column("max_rand_eval", np.max(rand_evals))
@@ -3008,17 +3075,15 @@ class WeightWatcher:
         # measure distance between random and non-random esd
         #  https://medium.com/@sourcedexter/how-to-find-the-similarity-between-two-probability-distributions-using-python-a7546e90a08d
         evals = ww_layer.evals
-        if evals is not None and len(evals>0):
-            rand_evals = self.random_eigenvalues(Wmats, n_comp, 1 , params)
-
-            value = jensen_shannon_distance(evals, rand_evals)
+        if evals is not None and len(evals) > 0:
+            value = jensen_shannon_distance(evals, reference_evals)
             ww_layer.add_column("rand_distance", value)
             
             # should be very close to bulk_max / lambda_max
-            value = np.max(rand_evals)/np.max(evals)
+            value = np.max(reference_evals)/np.max(evals)
             ww_layer.add_column("ww_softrank", value)
 
-            value = np.max(evals)-np.max(rand_evals)
+            value = np.max(evals)-np.max(reference_evals)
             ww_layer.add_column("ww_maxdist", value)
 
         if params[PLOT]:
@@ -3084,59 +3149,58 @@ class WeightWatcher:
         return ww_layer
     
     
-        # Not used yet
     def apply_detX(self, ww_layer, params=None):
-        """Compute the detX constraint, and optionally plot """
-                    
-        if params is None: params = DEFAULT_PARAMS.copy()
-        
-        plot = params[PLOT]           
-        savefig = params[SAVEFIG]
-        savedir = params[SAVEDIR]
+        """Compute the ERG rank in the normalization of the selected PL fit."""
+        if params is None:
+            params = DEFAULT_PARAMS.copy()
 
-        evals = ww_layer.evals        
-        evals, Wscale = rescale_eigenvalues(evals)
-        detX_num, detX_idx = detX_constraint(evals, rescale=False)
-        detX_val = evals[detX_idx]
+        plot = params[PLOT]
+        if params.get(PL_PACKAGE) == SHARP_MP_POWERLAW_PACKAGE:
+            from .WW_sharp_mp import sharp_mp_erg
 
+            # The fit has already run. Use its onset, not the smallest
+            # posterior-selected eigenvalue or an independently fitted MLE.
+            onset = getattr(ww_layer, 'sharp_mp_tail_onset', getattr(ww_layer, 'xmin', np.nan))
+            values = sharp_mp_erg(
+                ww_layer.evals, getattr(ww_layer, 'alpha', np.nan),
+                onset, getattr(ww_layer, 'num_pl_spikes', -1),
+                omit_top=getattr(ww_layer, 'sharp_mp_omitted_top', 0))
+            if plot and np.isfinite(values['detX_num']):
+                log_scale = values['sharp_mp_erg_log_scale']
+                x = np.asarray(ww_layer.evals, dtype=np.float64)
+                log_evals = (np.log(x[x > x.max() * 1e-12]) - log_scale) / np.log(10.)
+                log_xmin = (np.log(onset) - log_scale) / np.log(10.)
+                log_cut = np.log10(values['detX_val_unrescaled'])
+            else:
+                plot = False
+        else:
+            evals, Wscale = rescale_eigenvalues(ww_layer.evals)
+            detX_num, detX_idx = detX_constraint(evals, rescale=False)
+            cutoff = evals[detX_idx]
+            original = un_rescale_eigenvalues(evals, Wscale)
+            gap = detX_num - ww_layer.num_pl_spikes if ww_layer.has_column('num_pl_spikes') else np.nan
+            values = dict(detX_num=detX_num, num_ERG_spikes=detX_num, ERG_gap=gap,
+                          detX_val=original[detX_idx], detX_val_unrescaled=cutoff)
+            if plot:
+                log_evals = np.log10(evals[evals > EVALS_THRESH])
+                log_cut = np.log10(cutoff)
+                log_xmin = np.log10(ww_layer.xmin * np.max(evals) / ww_layer.xmax) if ww_layer.xmin else None
 
         if plot:
-            name = ww_layer.name
-            # fix rescaling to plot xmin
-
-            layer_id = ww_layer.layer_id  # where is the layer_id
-            plot_id =  ww_layer.plot_id
-            plt.title(f"DetX constraint for {name}")
+            plt.title(f"DetX constraint for {ww_layer.name}")
             plt.xlabel("log10 eigenvalues (norm scaled)")
-            nz_evals = evals[evals > EVALS_THRESH]
-            plt.hist(np.log10(nz_evals), bins=100)
-            plt.axvline(np.log10(detX_val), color='purple', label=r"detX$=1$")
-            
-            if ww_layer.xmin:
-                xmin = ww_layer.xmin *  np.max(evals)/ww_layer.xmax
-                plt.axvline(np.log10(xmin), color='red', label=r"PL $\lambda_{min}$")
-                
+            plt.hist(log_evals, bins=100)
+            plt.axvline(log_cut, color='purple', label=r"detX$=1$")
+            if log_xmin is not None:
+                plt.axvline(log_xmin, color='red', label=r"PL $\lambda_{min}$")
             plt.legend()
-            if savefig:
-                save_fig(plt, "detX", plot_id, savedir)
-            plt.show(); plt.clf()
+            if params[SAVEFIG]:
+                save_fig(plt, "detX", ww_layer.plot_id, params[SAVEDIR])
+            plt.show()
+            plt.clf()
 
-        ww_layer.add_column('detX_num', detX_num)
-        ww_layer.add_column('num_ERG_spikes', detX_num)
-
-        ERG_gap = np.nan
-        if ww_layer.has_column('num_pl_spikes'):
-            ERG_gap = detX_num - ww_layer.num_pl_spikes
-        ww_layer.add_column('ERG_gap', ERG_gap)
-
-        detX_val_unrescaled = evals[detX_idx]
-
-        evals = un_rescale_eigenvalues(evals, Wscale)
-        detX_val = evals[detX_idx]
-
-        ww_layer.add_column('detX_val', detX_val)
-        ww_layer.add_column('detX_val_unrescaled', detX_val_unrescaled)
-
+        for key, value in values.items():
+            ww_layer.add_column(key, value)
         return ww_layer
     
     
@@ -3192,12 +3256,19 @@ class WeightWatcher:
         
         fit_type =  params[FIT]
         pl_package = params[PL_PACKAGE]
+        fit_options = {}
+        sharp_mp_details = {}
+        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+            # A pooled or partial spectrum is not the ESD of a single matrix.
+            mats = ww_layer.Wmats
+            shape = np.shape(mats[0]) if isinstance(mats, list) and len(mats) == 1 else ()
+            fit_options.update(matrix_shape=shape, sharp_mp_details=sharp_mp_details)
 
         alpha, Lambda, xmin, xmax, D, sigma, num_pl_spikes, num_fingers, raw_alpha, status, warning = \
             self.fit_powerlaw(evals, xmin=xmin, xmax=xmax, plot=plot, layer_name=layer_name, layer_id=layer_id, \
                               plot_id=plot_id, sample=sample, sample_size=sample_size, savedir=savedir, savefig=savefig,  \
                               fix_fingers=fix_fingers, xmin_max=xmin_max, max_fingers=max_fingers, finger_thresh=finger_thresh, \
-                              fit_type=fit_type, pl_package=pl_package)
+                              fit_type=fit_type, pl_package=pl_package, **fit_options)
 
   
         
@@ -3207,6 +3278,8 @@ class WeightWatcher:
         ww_layer.add_column('D', D)
         ww_layer.add_column('sigma', sigma)
         ww_layer.add_column('num_pl_spikes', num_pl_spikes)
+        for key, value in sharp_mp_details.items():
+            ww_layer.add_column(key, value)
         #ww_layer.add_column('best_fit', best_fit) 
         #ww_layer.add_column('fit_entropy', fit_entropy) #-1 for PL, 
 
@@ -3400,7 +3473,10 @@ class WeightWatcher:
                 xmax=DEFAULT_XMAX,
                 base_model=None,
                 peft = DEFAULT_PEFT,
-                inverse = False
+                inverse = False,
+                include_moe_experts=False,
+                vector_entropy_thresholds=None,
+                traps=False
                 ):
         """
         Analyze the weight matrices of a model.
@@ -3437,10 +3513,11 @@ class WeightWatcher:
             
         randomize:  bool, default: False
             Randomizes the W matrices, plots the ESD and fits to the MP distribution
-            Attempts to find Correlation Traps by computing the number of spikes for the randomized ESD 
-            
-        
-            
+            Attempts to find Correlation Traps by computing the number of spikes for the randomized ESD
+
+        traps: bool, default: False
+            Alias for randomize. Setting either option to True enables correlation trap detection.
+
         ww2x:  bool, default: False (deprecated)
             Use weightwatcher version 0.2x style iterator, which slices up Conv2D layers in N=rf matrices
             This option is deprecated, please use pool = not ww2x
@@ -3473,9 +3550,12 @@ class WeightWatcher:
             re/set the channels from the default for the framework
             
         vectors:  bool, default: False
-            Compute the eigenvectors and plots various metrics, including the vector entropy and localization statistics, 
-            both as a sequence (elbow plots) and as histograms
-            Warning:  this takes more memory and some time
+            Summarize entropy, localization and participation for paired left
+            and right singular vectors. This requires a reduced SVD per matrix.
+
+        vector_entropy_thresholds: optional mapping
+            With vectors=True, count modes strictly above the supplied 'u'
+            and/or 'v' cutoffs in nats, overall and in each fitted region.
             
         stacked:   bool, default: False  (experimental)
             Stack all the weight matrices into a single Layer, and analyze
@@ -3526,8 +3606,13 @@ class WeightWatcher:
            Start layer id counter at 0 or 1
            Only can be reset for PyTorch models, used when the layer_id=0 is undesirable
            
-        powerlaw_package: 'ww' (default) | 'powerlaw'
-           Lets users reset the powerlaw package to the older version on pypi
+        pl_package: 'ww' (default) | 'powerlaw' | 'sharp_mp'
+           'sharp_mp' opts into the experimental joint MP/Pareto slope fit.
+           It requires one complete matrix ESD (at least 12 positive modes)
+           and estimates the tail onset and effective MP aspect ratio jointly.
+           With ERG=True or detX=True, sharp_mp uses the first downward
+           trace-log crossing at scale xmin * exp(1 / (alpha - 1)).
+           The default MLE and the PyPI powerlaw backend are unchanged.
            
         xmax: None | -1 | -2 ... |  'force'
            If 'force', resets the powerlaw_package to 'powerlaw'
@@ -3544,7 +3629,9 @@ class WeightWatcher:
             
         peft: set to True if using an PEFT / LORA fine-tuned model
         
-        inverse:  compute the inverse ESD 
+        inverse:  compute the inverse ESD
+        include_moe_experts: include ERGO-style packed expert, shared expert and router
+            projections in safetensors checkpoints, with one dense layer per matrix.
            
         """
         
@@ -3562,14 +3649,16 @@ class WeightWatcher:
         if ERG:
             detX = True
 
-        params=DEFAULT_PARAMS.copy()          
+        params=DEFAULT_PARAMS.copy()
+        if include_moe_experts:
+            params["include_moe_experts"] = True
         
         params[MIN_EVALS] = min_evals 
         params[MAX_EVALS] = max_evals
         params[MAX_N] = max_N
         
         params[PLOT] = plot
-        params[RANDOMIZE] = randomize
+        params[RANDOMIZE] = randomize or traps
         params[MP_FIT] = mp_fit
         #params[NORMALIZE] = normalize   #removed 0.6.5
         params[GLOROT_FIT] = glorot_fix
@@ -3588,6 +3677,8 @@ class WeightWatcher:
         params[CHANNELS_STR] = channels
         params[LAYERS] = layers
         params[VECTORS] = vectors
+        if vectors:
+            params['vector_entropy_thresholds'] = _vector_thresholds(vector_entropy_thresholds)
         params[STACKED] = stacked
         params[FIX_FINGERS] = fix_fingers
         params[XMIN_MAX] = xmin_max
@@ -3790,6 +3881,10 @@ class WeightWatcher:
         rng : None, int, or numpy.random.RandomState
             Optional random source used for reversible trap permutations.
             Passing the same seed/object makes trap detection reproducible across runs.
+        trap_burden_mode : {"fast", "full"}
+            The default fast mode reuses the permuted basis. Full mode restores
+            the original matrix and compares its singular vectors with those
+            of each unpermuted trap.
         """
 
         if model is not None and randomized_model is not None:
@@ -3912,7 +4007,6 @@ class WeightWatcher:
 
         original_basis_cache = None
         if params.get("compute_original_basis", True):
-            self.apply_esd(ww_layer, params)
             original_basis_cache = self.compute_original_basis_for_traps(ww_layer, params=params)
 
         if params.get("already_randomized", False):
@@ -4150,6 +4244,11 @@ class WeightWatcher:
 
         trace_event("original_basis_metrics", phase="analyze_traps", layer_id=int(ww_layer.layer_id))
         W_true = ww_layer.Wmats[0].astype(float)
+        if params.get("already_randomized"):
+            p_ids = params.get("permuted_ids")
+            if p_ids is None:
+                raise ValueError(f"Missing permute_ids for already-randomized layer_id={ww_layer.layer_id}.")
+            W_true = unpermute_matrix(W_true, p_ids)
         U0, S0, V0h = svd_full(W_true, method=params[SVD_METHOD])
         return {
             "W_true": W_true,
@@ -4161,13 +4260,11 @@ class WeightWatcher:
 
     def analyze_single_trap(self, ww_layer, trap_mode_index, original_basis_cache=None, params=None, trap_index=1, bulk_stats=None, precomputed_svd=None):
         if params is None: params = DEFAULT_PARAMS.copy()
-        if original_basis_cache is None:
+        if original_basis_cache is None and params.get("compute_original_basis", True):
             original_basis_cache = self.compute_original_basis_for_traps(ww_layer, params=params)
         if bulk_stats is None:
             bulk_stats = {}
 
-        trace_event("analyze_traps_layer_start", phase="analyze_traps", layer_id=int(ww_layer.layer_id), layer_name=ww_layer.name, trap_burden_mode=params.get("trap_burden_mode"), bulk_mode_sample=params.get("bulk_mode_sample"), cached=bool(params.get("already_randomized", False)))
-        trace_event("full_bulk_metrics", phase="analyze_traps", layer_id=int(ww_layer.layer_id), mode="full")
         W_perm = ww_layer.Wmats[0].astype(float)
         p_ids = ww_layer.permute_ids[0]
 
@@ -4318,19 +4415,14 @@ class WeightWatcher:
                 top_5_lift_excess_pos = float(max(top_5_lift - 1.0, 0.0))
                 log1p_top_5_lift = float(np.log1p(top_5_lift))
 
-            W_orig = original_basis_cache["W_true"]
-            X = W_orig.T @ W_orig
-            evals_x, evecs_x = np.linalg.eigh(X)
-            order = np.argsort(evals_x)[::-1]
-            lam = evals_x[order]
-            phi = evecs_x[:, order]
-            v_norm = np.linalg.norm(v_trap)
-            if v_norm > 0:
-                v_unit = v_trap / v_norm
-                p = np.abs(phi.T @ v_unit) ** 2
-                p_sum = float(np.sum(p))
-                if p_sum > 0:
-                    p = p / p_sum
+            # Reuse the same right singular basis for all overlap statistics.
+            # For wide layers its extra null modes have zero eigenvalues.
+            svals = S_perm if original_basis_cache is None else original_basis_cache["S0"]
+            lam = np.zeros_like(right_overlaps)
+            lam[:len(svals)] = svals ** 2
+            p_sum = float(np.sum(right_overlaps))
+            if p_sum > 0:
+                p = right_overlaps / p_sum
                 ov_lam_weighted_mean = float(np.sum(p * lam))
                 ov_lam_weighted_var = float(np.sum(p * (lam - ov_lam_weighted_mean) ** 2))
                 ranks = np.arange(1, len(lam) + 1, dtype=float)
@@ -4650,7 +4742,11 @@ class WeightWatcher:
         metrics = ["log_norm","alpha","alpha_weighted","log_alpha_norm", "log_spectral_norm","stable_rank","mp_softrank"]
         for metric in metrics:
             if metric in columns:
-                summary[metric]=details[metric].mean()
+                values = details[metric]
+                if ("sharp_mp_error" in columns and "status" in columns
+                        and metric in ("alpha", "alpha_weighted", "log_alpha_norm")):
+                    values = values[details["status"] != FAILED]
+                summary[metric] = values.mean()
                 
         return summary
 
@@ -4701,7 +4797,7 @@ class WeightWatcher:
                 savefig=DEF_SAVE_DIR, ww2x=False, pool=True,
                 conv2d_fft=False,  fft=False, conv2d_norm=True, 
                 intra=False, channels=None, stacked=False,  start_ids=0,                 
-                base_model=None, peft=DEFAULT_PEFT):
+                base_model=None, peft=DEFAULT_PEFT, include_moe_experts=False):
         """
         Same as analyze() , but does not run the ESD or Power law fits
         
@@ -4722,6 +4818,9 @@ class WeightWatcher:
             pool=False
             
         params = DEFAULT_PARAMS.copy()
+        if include_moe_experts:
+            params["include_moe_experts"] = True
+            params["describe_moe_metadata"] = not (intra or stacked or peft or self.base_model is not None)
 
         params[MIN_EVALS] = min_evals 
         params[MAX_EVALS] = max_evals
@@ -4915,7 +5014,7 @@ class WeightWatcher:
             valid = False
             
         pl_package = params[PL_PACKAGE]
-        if pl_package not in [POWERLAW_PACKAGE, WW_POWERLAW_PACKAGE]:
+        if pl_package not in [POWERLAW_PACKAGE, WW_POWERLAW_PACKAGE, SHARP_MP_POWERLAW_PACKAGE]:
             logger.fatal(f"Powerlaw Package not valid={pl_package}, default is {DEFAULT_POWERLAW_PACKAGE}")
             valid = False
             
@@ -4935,6 +5034,13 @@ class WeightWatcher:
                 logger.fatal(f"{PL_PACKAGE} only supports PowerLaw fits, but {FIT}={fit_type}")
                 valid = False
                 
+        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+            if (fit_type not in [PL, POWER_LAW] or xmax == XMAX_FORCE or
+                    fix_fingers or params.get(XMIN_MAX) is not None or
+                    params.get(INVERSE) or params.get(INTRA)):
+                logger.warning('sharp_mp supports automatic pure Pareto onset on a complete ESD; '
+                               'fixed/clipped cutoff, forced xmax, inverse and intra are unsupported')
+                valid = False
         #if ((xmax is None) or (xmax is False) or (xmax!=FORCE) or (isinstance(xmax, int))) and fix_fingers in [XMIN_PEAK, CLIP_XMAX]:
         #    logger.warning(f"{FIX_FINGERS} ignores xmax = {xmax}" )
         #    valid = True
@@ -5120,11 +5226,108 @@ class WeightWatcher:
         plt.show(); plt.clf()
         
 
+    def _fit_sharp_mp_powerlaw(self, evals, matrix_shape, xmax, plot, layer_name,
+                               plot_id, savedir, savefig, details):
+        """Adapt the experimental joint slope fit to the legacy fit tuple."""
+        from .WW_sharp_mp import fit_sharp_mp, mixture_density
+
+        if details is None:
+            details = {}
+        details.update({
+            "sharp_mp_converged": False, "sharp_mp_error": "",
+            "sharp_mp_candidate_alpha": np.nan, "sharp_mp_alpha_at_bound": False,
+            "sharp_mp_q": np.nan, "sharp_mp_bulk_mean": np.nan,
+            "sharp_mp_tail_weight": np.nan, "sharp_mp_tail_onset": np.nan,
+            "sharp_mp_bulk_ks": np.nan, "sharp_mp_cdf_rmse": np.nan,
+            "sharp_mp_slope_rmse": np.nan, "sharp_mp_score": np.nan,
+            "sharp_mp_overlap": np.nan, "sharp_mp_count_above_onset": -1,
+            "sharp_mp_posterior_k": -1, "sharp_mp_top_k": -1,
+            "sharp_mp_omitted_top": 0,
+        })
+
+        if xmax is None or xmax is False:
+            omit_top = 0
+        elif (isinstance(xmax, numbers.Integral) and not isinstance(xmax, bool)
+              and xmax != 0):
+            omit_top = abs(int(xmax))
+        else:
+            raise ValueError("sharp_mp xmax must be None or a nonzero integer")
+        details["sharp_mp_omitted_top"] = omit_top
+        failed = (-1, -1, -1, -1, -1, np.nan, -1, 0, -1, FAILED, "")
+        try:
+            if omit_top > len(evals) / 2:
+                raise ValueError("Cannot omit more than half the spectrum")
+            row = fit_sharp_mp(evals, matrix_shape, omit_top=omit_top)
+        except (ValueError, FloatingPointError, OverflowError) as err:
+            details["sharp_mp_error"] = str(err)
+            logger.warning("Sharp MP fit failed: %s", err)
+            return failed
+
+        details.update({
+            "sharp_mp_converged": row["converged"],
+            "sharp_mp_candidate_alpha": row["alpha"],
+            "sharp_mp_alpha_at_bound": row["alpha_at_bound"],
+            "sharp_mp_q": row["q"], "sharp_mp_bulk_mean": row["bulk_mean"],
+            "sharp_mp_tail_weight": row["tail_weight"],
+            "sharp_mp_tail_onset": row["tail_onset"],
+            "sharp_mp_bulk_ks": row["bulk_weighted_ks"],
+            "sharp_mp_cdf_rmse": row["cdf_rmse"],
+            "sharp_mp_slope_rmse": row["slope_rmse"],
+            "sharp_mp_score": row["score"], "sharp_mp_overlap": row["overlap"],
+            "sharp_mp_count_above_onset": row["count_above_onset"],
+            "sharp_mp_posterior_k": row["posterior_k"],
+            "sharp_mp_top_k": row["k"],
+        })
+
+        if not row["converged"] or not np.isfinite(row["tail_ks"]):
+            details["sharp_mp_error"] = ("Solver did not converge" if not row["converged"]
+                                         else "Insufficient posterior-selected tail modes")
+            logger.warning("Sharp MP fit failed: %s", details["sharp_mp_error"])
+            return failed
+
+        alpha = row["alpha"]
+        xmin = row["tail_onset"]
+        D = row["tail_ks"]
+        warning = ""
+        if alpha < OVER_TRAINED_THRESH:
+            warning = OVER_TRAINED
+        elif alpha > UNDER_TRAINED_THRESH:
+            warning = UNDER_TRAINED
+
+        if plot:
+            x = np.sort(np.asarray(evals, dtype=float))[::-1][omit_top:]
+            x = x[x > max(x[0], 1e-300) * 1e-12]
+            if len(x) > 1 and x[-1] < x[0]:
+                bins = np.geomspace(x[-1], x[0], min(100, len(x)) + 1)
+                grid = np.unique(np.r_[np.geomspace(x[-1], x[0], 512), xmin])
+                bulk, tail = mixture_density(grid, row)
+                plt.hist(x, bins=bins, density=True, alpha=.3, label="ESD")
+                for density, label in ((bulk, "MP bulk"), (tail, "Pareto component"),
+                                       (bulk + tail, "Joint fit")):
+                    mask = np.isfinite(density) & (density > 0)
+                    if np.any(mask):
+                        plt.plot(grid[mask], density[mask], label=label)
+                plt.axvline(xmin, color="red", linestyle="--", label="Fitted onset")
+                plt.xscale("log")
+                plt.yscale("log")
+                plt.title("Sharp MP: {} (alpha={:.3f})".format(layer_name, alpha))
+                plt.legend()
+                if savefig:
+                    save_fig(plt, "esd", plot_id, savedir)
+                plt.show()
+                plt.clf()
+
+        # No MLE standard error is reported for a slope estimate. The fitted
+        # onset and posterior-selected count are intentionally distinct.
+        return (alpha, -1, xmin, row["xmax"], D, np.nan, row["posterior_k"],
+                0, -1, SUCCESS, warning)
+
     def fit_powerlaw(self, evals, xmin=None, xmax=None, plot=True, layer_name="", layer_id=0, plot_id=0, \
                      sample=False, sample_size=None,  savedir=DEF_SAVE_DIR, savefig=True, \
                      thresh=EVALS_THRESH,\
                      fix_fingers=False, finger_thresh=DEFAULT_FINGER_THRESH, xmin_max=None, max_fingers=DEFAULT_MAX_FINGERS, \
-                     fit_type=POWER_LAW, pl_package=WW_POWERLAW_PACKAGE):
+                     fit_type=POWER_LAW, pl_package=WW_POWERLAW_PACKAGE,
+                     matrix_shape=None, sharp_mp_details=None):
         """Fit eigenvalues to powerlaw or truncated_power_law
         
             if xmin is 
@@ -5139,6 +5342,16 @@ class WeightWatcher:
                      
          """
          
+        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+            if matrix_shape is None:
+                raise ValueError('matrix_shape is required for sharp_mp')
+            if (fit_type not in [PL, POWER_LAW] or xmin not in (None, -1) or
+                    xmin_max is not None or fix_fingers or sample):
+                raise ValueError('sharp_mp requires automatic onset, no finger clipping or sampling')
+            return self._fit_sharp_mp_powerlaw(evals, matrix_shape, xmax, plot,
+                                              layer_name, plot_id, savedir, savefig,
+                                              sharp_mp_details)
+
         status = None
         
         # defaults for failed status
@@ -5530,22 +5743,27 @@ class WeightWatcher:
         
         # TODO:  check normalization on all
         norm = np.sum(evals)
-        log_norm = np.log10(norm)
-
-        spectral_norm = np.max(evals)     
-        log_spectral_norm = np.log10(spectral_norm)
+        spectral_norm = np.max(evals)
+        N = ww_layer.N
+        hard_rank = matrix_rank(np.sqrt(evals), N)
+        if spectral_norm == 0:
+            # A zero matrix has no log scale or normalized spectrum.
+            log_norm = log_spectral_norm = stable_rank = entropy = np.nan
+        else:
+            log_norm = np.log10(norm)
+            log_spectral_norm = np.log10(spectral_norm)
+            stable_rank = norm / spectral_norm
+            entropy = matrix_entropy(np.sqrt(evals), N)
         
         # TODO: check formula
         alpha = ww_layer.alpha
-        alpha_weighted = alpha*log_spectral_norm
-        log_alpha_norm = np.log10(np.sum( [ ev**alpha for ev in evals]))
+        if spectral_norm == 0 or (params.get(PL_PACKAGE) == SHARP_MP_POWERLAW_PACKAGE and ww_layer.status == FAILED):
+            # The legacy -1 sentinel is not a fitted exponent.
+            alpha_weighted = log_alpha_norm = np.nan
+        else:
+            alpha_weighted = alpha * log_spectral_norm
+            log_alpha_norm = np.log10(np.sum([ev**alpha for ev in evals]))
         
-        stable_rank = norm / spectral_norm
-
-        N = ww_layer.N
-        hard_rank = matrix_rank(np.sqrt(evals), N)
-        entropy = matrix_entropy(np.sqrt(evals), N)
-                    
         ww_layer.add_column(METRICS.NORM, norm)
         ww_layer.add_column(METRICS.LOG_NORM, log_norm)
         ww_layer.add_column(METRICS.SPECTRAL_NORM, spectral_norm)
@@ -6163,8 +6381,14 @@ class WeightWatcher:
         if mode_type not in ("trap", "bulk"):
             raise ValueError("mode_type must be 'trap' or 'bulk'")
         if mode_type == "trap":
-            first_ids = list(mode_ids_by_layer.values())[0] if mode_ids_by_layer else []
-            return self.remove_traps(randomized_model=randomized_model, trap_indices=first_ids, trap_state=trap_state, mode_type="trap", **kwargs)
+            selections = [(int(layer_id), trap_id)
+                          for layer_id, trap_ids in (mode_ids_by_layer or {}).items()
+                          for trap_id in trap_ids]
+            if not selections:
+                raise ValueError("trap_indices must be non-empty when provided")
+            traps = pd.DataFrame(selections, columns=["layer_id", "trap_index"])
+            return self.remove_traps(randomized_model=randomized_model, traps=traps,
+                                     trap_state=trap_state, mode_type="trap", **kwargs)
         return self.remove_traps(randomized_model=randomized_model, trap_state=trap_state, bulk_ids_by_layer=mode_ids_by_layer, mode_type="bulk", **kwargs)
 
 
@@ -6178,210 +6402,188 @@ class WeightWatcher:
 
 
     def analyze_vectors(self, model=None, layers=[], min_evals=DEFAULT_MIN_EVALS, max_evals=DEFAULT_MAX_EVALS,
-                plot=True,  savefig=DEF_SAVE_DIR, channels=None):
-        """Seperate method to analyze the eigenvectors of each layer"""
-        
-        self.set_model_(model)          
-        
-        params=DEFAULT_PARAMS.copy()
-        params[SAVEFIG] = savefig
-        
-        logger.debug("params {}".format(params))
-        if not WeightWatcher.valid_params(params):
-            msg = "Error, params not valid: \n {}".format(params)
-            logger.error(msg)
-            raise Exception(msg)
-        
-        params = self.normalize_params(params)
-        logger.info("params {}".format(params))
+                        plot=True, savefig=DEF_SAVE_DIR, channels=None, svd_method=FAST_SVD,
+                        pl_package=WW_POWERLAW_PACKAGE, fit_tail=True, vector_entropy_thresholds=None):
+        """Return one row per paired singular mode for the selected layers.
 
-        layer_iterator = self.make_layer_iterator(model=self.model, layers=layers, params=params)
-        
-        for id, ww_layer in enumerate(layer_iterator):
-            if not ww_layer.skipped and ww_layer.has_weights:
-                logger.info("LAYER: {} {}  : {}".format(ww_layer.layer_id, ww_layer.the_type, type(ww_layer.frameword_layer)))
-                self.apply_analyze_eigenvectors(ww_layer, params)
-                
-        return   
-
-
-    def apply_analyze_eigenvectors(self, ww_layer, params=None):
-        """Compute and plot eigenvectors metrics: 
-
-        - vector_entropies
-        - localization_ratios
-        - participation_ratios
-        
-        Note:  no  normalization is applied
-        
-        Does not modify the ww_layer (yet)
-        
+        U and V refer to the rows and columns of each matrix in Wmats,
+        respectively (after WeightWatcher's framework-specific extraction).
+        The legacy histogram entropy and localization/participation ratios
+        are unchanged. By default fit the ESD to identify bulk and tail.
+        Optional absolute entropy thresholds are a mapping with keys 'u'
+        and/or 'v'; these are not dimension-calibrated significance tests.
         """
-        
-        if params is None: params = DEFAULT_PARAMS.copy()
-        
-        layer_id = ww_layer.layer_id
-        plot_id = ww_layer.plot_id
-        layer_alias = self._preferred_layer_name(ww_layer)
-        layer_name = self._append_longname(f"Layer {plot_id}", layer_alias)
+        self.set_model_(model)
+        params = DEFAULT_PARAMS.copy()
+        params.update({SAVEFIG: savefig, PLOT: plot, MIN_EVALS: min_evals,
+                       MAX_EVALS: max_evals, CHANNELS_STR: channels, LAYERS: layers,
+                       SVD_METHOD: svd_method, PL_PACKAGE: pl_package,
+                       'vector_entropy_thresholds': _vector_thresholds(vector_entropy_thresholds)})
+        if not WeightWatcher.valid_params(params):
+            raise ValueError("Invalid analyze_vectors parameters")
+        params = self.normalize_params(params)
+        frames = []
+        for ww_layer in self.make_layer_iterator(model=self.model, layers=layers, params=params):
+            if not ww_layer.skipped and ww_layer.has_weights:
+                self.apply_normalize_Wmats(ww_layer, params)
+                data = self.apply_analyze_eigenvectors(ww_layer, params, fit_tail=fit_tail)
+                if not data.empty:
+                    frames.append(data)
+        return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
-        M = ww_layer.M
-        N = ww_layer.N    
-        
-        Wmats = ww_layer.Wmats
-        if type(Wmats) is not list:
-            Wmats = [Wmats]
 
-        savedir = params.get(SAVEDIR)
-        savefig = params.get(SAVEFIG)
-        all_evals = []
+    def apply_analyze_eigenvectors(self, ww_layer, params=None, fit_tail=False):
+        """Analyze paired left/right singular vectors, retaining legacy summary columns.
 
-        all_vec_entropies = []
-        all_loc_ratios = []
-        all_part_ratios = []
-        
-        for W in Wmats:
-            W = W.astype(float)
-            if W.shape[0]<=W.shape[1]:
-                X = np.matmul(W, W.T)
-            else:
-                X = np.matmul(W.T, W)
+        All metrics use the existing unnormalized definitions. The fitted xmin
+        splits the paired spectrum into bulk (< xmin) and tail (>= xmin).
+        Missing or failed fits leave modes unclassified. Degenerate singular
+        subspaces may have nonunique individual vector metrics.
+        """
+        if params is None:
+            params = DEFAULT_PARAMS.copy()
+        thresholds = _vector_thresholds(params.get('vector_entropy_thresholds'))
 
-            evals, V = eig_full(X, method=params[SVD_METHOD])
-            all_evals.extend(evals)
+        names = ('vec_entropy', 'loc_ratio', 'part_ratio')
+        metrics = (_mode_entropy, localization_ratio, participation_ratio)
+        Wmats = ww_layer.Wmats if isinstance(ww_layer.Wmats, list) else [ww_layer.Wmats]
+        records = []
+        for matrix_id, W in enumerate(Wmats):
+            W = np.asarray(W, dtype=np.complex128 if np.iscomplexobj(W) else np.float64)
+            if W.ndim != 2:
+                raise ValueError("Singular-vector analysis requires two-dimensional weight matrices")
+            U, s, Vh = svd_reduced(W, method=params[SVD_METHOD])
+            # Match the number of modes in the fitted ESD, including partial spectra.
+            n_comp = int(getattr(ww_layer, 'num_components', len(s)))
+            for mode in range(min(len(s), n_comp)):
+                u, v = U[:, mode], Vh[mode, :].conj()
+                record = {'layer_id': ww_layer.layer_id, 'name': ww_layer.name,
+                          'longname': getattr(ww_layer, 'longname', ww_layer.name),
+                          'matrix_id': matrix_id, 'mode': mode, 'singular_value': float(s[mode]),
+                          'eigenvalue': float(s[mode]) ** 2,
+                          'u_length': len(u), 'v_length': len(v)}
+                for side, vector in (('u', u), ('v', v)):
+                    for name, metric in zip(names, metrics):
+                        record[f'{side}_{name}'] = float(metric(vector))
+                    if side in thresholds:
+                        record[f'{side}_high_entropy'] = record[f'{side}_vec_entropy'] > thresholds[side]
+                records.append(record)
 
-            vec_entropies = []
-            loc_ratios = []
-            part_ratios = []
-                
-            for col in range(min(M,N)):
-                vec_entropies.append(discrete_entropy(V[:,col]))
-                loc_ratios.append(localization_ratio(V[:,col]))
-                part_ratios.append(participation_ratio(V[:,col]))
+        data = pd.DataFrame.from_records(records)
+        if data.empty:
+            return data
+        data = data.sort_values('eigenvalue', kind='stable').reset_index(drop=True)
+        if fit_tail:
+            # The standalone entry point can fit the spectrum without a second SVD.
+            ww_layer.evals = data.eigenvalue.to_numpy()
+            fit_params = dict(params, **{PLOT: False, SAVEFIG: False})
+            self.apply_powerlaw(ww_layer, fit_params)
 
-            all_vec_entropies.extend(vec_entropies)
-            all_loc_ratios.extend(loc_ratios)  
-            all_part_ratios.extend(part_ratios)   
-                
-        
-        sort_ids = np.argsort(all_evals)
-                
+        xmin = getattr(ww_layer, 'xmin', None)
+        split = (isinstance(xmin, numbers.Real) and np.isfinite(xmin) and xmin > 0
+                 and getattr(ww_layer, 'status', None) != FAILED)
+        data['region'] = 'unclassified'
+        data['xmin'] = np.nan
+        if split:
+            # The fit may have used svdvals rather than the factorization.
+            # If the spectra agree, classify by matched ranks to keep a mode
+            # at xmin in the tail despite solver roundoff.
+            evals = data.eigenvalue.to_numpy()
+            reference = np.asarray(getattr(ww_layer, 'evals', evals))
+            if (reference.shape == evals.shape and
+                    np.allclose(np.sort(reference), evals, rtol=1e-4,
+                                atol=1e-12 * float(evals[-1]))):
+                evals = np.sort(reference)
+            data['region'] = np.where(evals < xmin, 'bulk', 'tail')
+            data['xmin'] = xmin
+
+        # Overall and split summaries for both sides. Keep the historical
+        # bulk_mean_vec_entropy etc. aliases for the smaller Gram side.
+        ww_layer.add_column('num_vector_modes', len(data))
+        bulk = data.region == 'bulk'
+        tail = data.region == 'tail'
+        if split:
+            ww_layer.add_column('num_bulk_vector_modes', int(bulk.sum()))
+            ww_layer.add_column('num_tail_vector_modes', int(tail.sum()))
+        for name in names:
+            for side in ('u', 'v'):
+                values = data[f'{side}_{name}'].to_numpy()
+                ww_layer.add_column(f'mean_{side}_{name}', float(values.mean()))
+                ww_layer.add_column(f'var_{side}_{name}', float(values.var()))
+                if split:
+                    for region, mask in (('bulk', bulk), ('tail', tail)):
+                        selected = values[mask.to_numpy()]
+                        ww_layer.add_column(f'{region}_mean_{side}_{name}',
+                                            float(selected.mean()) if len(selected) else np.nan)
+                        ww_layer.add_column(f'{region}_var_{side}_{name}',
+                                            float(selected.var()) if len(selected) else np.nan)
+                    if name == 'vec_entropy':
+                        bm, tm = getattr(ww_layer, f'bulk_mean_{side}_{name}'), getattr(ww_layer, f'tail_mean_{side}_{name}')
+                        ww_layer.add_column(f'tail_minus_bulk_{side}_{name}', tm - bm)
+                        ww_layer.add_column(f'tail_to_bulk_{side}_{name}', tm / bm if bm > 0 else np.nan)
+            if split:
+                legacy = np.where(data.u_length <= data.v_length,
+                                  data[f'u_{name}'], data[f'v_{name}'])
+                for region, mask in (('bulk', bulk), ('tail', tail)):
+                    selected = legacy[mask.to_numpy()]
+                    ww_layer.add_column(f'{region}_mean_{name}',
+                                        float(selected.mean()) if len(selected) else np.nan)
+                    ww_layer.add_column(f'{region}_var_{name}',
+                                        float(selected.var()) if len(selected) else np.nan)
+
+        for side, threshold in thresholds.items():
+            ww_layer.add_column(f'{side}_entropy_threshold', threshold)
+            regions = [('all', np.ones(len(data), dtype=bool))]
+            if split:
+                regions += [('bulk', bulk.to_numpy()), ('tail', tail.to_numpy())]
+            for region, mask in regions:
+                flags = data[f'{side}_high_entropy'].to_numpy()[mask]
+                ww_layer.add_column(f'{region}_{side}_high_entropy_count', int(flags.sum()))
+                ww_layer.add_column(f'{region}_{side}_high_entropy_pct',
+                                    float(100 * flags.mean()) if len(flags) else np.nan)
+
         if params[PLOT]:
-            fig, axs = plt.subplots(4, figsize=(8, 12))
-            
-            fig.suptitle("Vector Localization Metrics for {}".format(layer_name))   
-            
-            data = np.array(all_vec_entropies)[sort_ids]
-            axs[0].scatter(np.arange(len(data)), data, marker=".", label='vec_entropy')
-            axs[0].set_ylabel("Vector Entropies")        
-            axs[0].label_outer()   
-            
-            data = np.array(all_loc_ratios)[sort_ids]        
-            axs[1].scatter(np.arange(len(data)), data, marker=".", label='loc_ratio')
-            axs[1].set_ylabel("Localization Ratios")            
-            axs[1].label_outer()   
-            
-            data = np.array(all_part_ratios)[sort_ids]        
-            axs[2].scatter(np.arange(len(data)), data, marker=".", label='part_ratio')
-            axs[2].set_ylabel("Participation Ratios")  
-            axs[2].label_outer()     
-            
-            data = np.array(all_evals)[sort_ids]        
-            axs[3].scatter(np.arange(len(data)), data, marker=".", label='eigenvalue')
-            axs[3].set_ylabel("Eigenvalues")  
-            axs[3].label_outer() 
-            
-        
-            sorted_evals = np.array(all_evals)[sort_ids]        
-            if ww_layer.has_column('xmin'):
-                xmin = ww_layer.xmin
-                #find index of eigenvalue closest to xmin
-                
-                xvals = np.where(sorted_evals < xmin)[0]
-                if len(xvals)>0:
-                    xval = xvals[-1]
-                    for ax in axs:
-                        ax.axvline(x=xval, color='r', label='xmin')
-                        ax.legend()
-                else:
-                    logger.warning("xmin can not be displayed")
-        
-            if savefig:
-                save_fig(plt, "vector_metrics", ww_layer.plot_id, savedir)
-            plt.show(); plt.clf()
+            layer_name = self._append_longname(f"Layer {ww_layer.plot_id}", self._preferred_layer_name(ww_layer))
+            titles = ('Vector Entropy', 'Localization Ratio', 'Participation Ratio')
+            fig, axs = plt.subplots(4, figsize=(8, 12), sharex=True)
+            fig.suptitle(f"Singular Vector Metrics for {layer_name}")
+            for ax, name, title in zip(axs[:3], names, titles):
+                for side, label in (('u', 'Left (U)'), ('v', 'Right (V)')):
+                    ax.scatter(np.arange(len(data)), data[f'{side}_{name}'], marker='.', label=label)
+                ax.set_ylabel(title)
+                ax.legend()
+            axs[3].scatter(np.arange(len(data)), data.eigenvalue, marker='.')
+            axs[3].set_ylabel("Eigenvalue")
+            axs[3].set_xlabel("Mode rank (ascending eigenvalue)")
+            if split:
+                for ax in axs:
+                    ax.axvline(int(bulk.sum()) - 0.5, color='r', linestyle='--')
+            if params.get(SAVEFIG):
+                save_fig(plt, "vector_metrics", ww_layer.plot_id, params.get(SAVEDIR))
+            plt.show()
+            plt.close(fig)
 
-        # Histogram plots, similar to the JMLR paper
-        if ww_layer.has_column('xmin'):
-            xmin = ww_layer.xmin
-            #find index of eigenvalue closest to xmin
-            sorted_evals = np.array(all_evals)[sort_ids]        
-            bulk_ids = np.where(sorted_evals < xmin)[0]
-            tail_ids = np.where(sorted_evals >= xmin)[0]
-            
-            
-            if len(bulk_ids)==0:
-                logger.warning("no bulk data to plot, xmin={:0.2f}".format(xmin))
-            if len(tail_ids)==0:
-                logger.warning("no tail data to plot, xmin={:0.2f}".format(xmin))
+            if split:
+                fig, axs = plt.subplots(3, 2, figsize=(10, 9))
+                fig.suptitle(f"Singular Vector Bulk/Tail Metrics for {layer_name}")
+                for i, (name, title) in enumerate(zip(names, titles)):
+                    for j, (side, label) in enumerate((('u', 'Left (U)'), ('v', 'Right (V)'))):
+                        ax = axs[i, j]
+                        for region, mask, color in (('bulk', bulk, 'blue'), ('tail', tail, 'purple')):
+                            selected = data.loc[mask, f'{side}_{name}'].to_numpy()
+                            if len(selected):
+                                ax.hist(selected, bins=100, color=color, alpha=0.5, label=region, density=True)
+                        ax.set_title(f'{label}: {title}')
+                        if len(data.loc[bulk | tail]):
+                            ax.legend()
+                fig.tight_layout()
+                if params.get(SAVEFIG):
+                    save_fig(plt, "vector_histograms", ww_layer.plot_id, params.get(SAVEDIR))
+                plt.show()
+                plt.close(fig)
+        return data
 
-            arrays = [all_vec_entropies, all_loc_ratios, all_part_ratios]
-            titles = ["Vector Entropies", "Localization Ratios", "Participation Ratios"]
-            names  = ['vec_entropy', 'loc_ratio', 'part_ratio']
-            
-            #layer stats
-            for name, arr in zip(names,arrays):     
-                data = np.array(arr)[sort_ids]        
-                bulk_data = data[bulk_ids]
-                tail_data = data[tail_ids]
-                
-                bulk_mean, bulk_var = np.mean(bulk_data), np.var(bulk_data)
-                tail_mean, tail_var = np.mean(tail_data), np.var(tail_data)
 
-                ww_layer.add_column("bulk_mean_{}".format(name), bulk_mean)
-                ww_layer.add_column("bulk_var_{}".format(name), bulk_var)
- 
-                ww_layer.add_column("tail_mean_{}".format(name), tail_mean)
-                ww_layer.add_column("tail_var_{}".format(name), tail_var)
-                    
-
-            if params[PLOT]:
-                fig, axs = plt.subplots(3)
-                fig.suptitle("Vector Bulk/Tail Metrics for {}".format(layer_name))   
-                
-                arrays = [all_vec_entropies, all_loc_ratios, all_part_ratios]
-                titles = ["Vector Entropies", "Localization Ratios", "Participation Ratios"]
-                
-                for ix, ax in enumerate(axs):
-                    arr = arrays[ix]
-                    title = titles[ix]
-                    
-                    data = np.array(arr)[sort_ids]        
-                    bulk_data = data[bulk_ids]
-                    tail_data = data[tail_ids]
-                    
-                    
-                    # should never happen
-                    if len(bulk_data)>0:
-                        ax.hist(bulk_data, bins=100, color='blue', alpha=0.5, label='bulk', density=True)
-    
-                    # might happen
-                    if len(tail_data) > 0:
-                        ax.hist(tail_data, bins=100, color='purple', alpha=0.5, label='tail', density=True)
-    
-                    ax.set_ylabel(title) 
-                    ax.label_outer() 
-                    ax.legend()
-                    
-                    
-                
-                if savefig:
-                    save_fig(plt, "vector_histograms", ww_layer.plot_id, savedir)
-                plt.show(); plt.clf()
-       
-       
-        return
-    
-    
     # TODO: add
     #   NOT IMPLEMENTED YET BELOW
     # 
@@ -6921,6 +7123,30 @@ class SafeTensorDict(dict):
         except Exception as e:
             logging.error(f"Error occurred while getting value for key")
             raise e
+
+    def moe_layers(self, layer_map, start_id):
+        """Discover ERGO projections from metadata without loading packed tensors."""
+        packed = (".feed_forward.up_proj", ".feed_forward.down_proj")
+        dense = (".feed_forward.shared_up_proj", ".feed_forward.shared_down_proj",
+                 ".feed_forward.gate_kernel")
+        handles = {}
+        for handle in self.handles:
+            for key in handle.keys():
+                if key.endswith(packed + dense):
+                    handles.setdefault(key, handle)
+
+        for key in layer_map:
+            if key not in handles:
+                continue
+            tensor_slice = handles[key].get_slice(key)
+            shape = tensor_slice.get_shape()
+            if key.endswith(packed) and len(shape) == 3:
+                for expert_id in range(shape[0]):
+                    yield SafeTensorProjection(start_id, key, tensor_slice, shape[1:], expert_id)
+                    start_id += 1
+            elif key.endswith(dense) and len(shape) == 2:
+                yield SafeTensorProjection(start_id, key, tensor_slice, shape)
+                start_id += 1
     
     def __getitem__(self, key):
         return self.get_value(key)

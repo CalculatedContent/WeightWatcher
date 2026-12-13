@@ -4,6 +4,35 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-12
+
+Changes since 0.8.8 are in [PR #403](https://github.com/CalculatedContent/WeightWatcher/pull/403).
+
+### Added
+
+- `analyze(traps=True)` enables the same correlation-trap diagnostics as `randomize=True`. Both options default to false.
+- `pl_package="sharp_mp"` fits a Marchenko–Pastur bulk and a Pareto tail jointly. It reports the fitted onset, posterior tail count, effective aspect ratio, convergence and fit diagnostics. `pl_package="ww"` remains the default.
+- With Sharp MP, `ERG=True` or `detX=True` computes a signed trace-log gap using the fitted Pareto scale. Other estimators retain Frobenius normalization.
+- `analyze_vectors()` reports left and right singular-vector metrics by mode. `analyze(vectors=True)` summarizes them by layer, bulk and tail. `vector_entropy_thresholds` enables counts and percentages for either side.
+- `include_moe_experts=True` in `describe()` and `analyze()` exposes individual ERGO-style expert projections in sharded safetensors checkpoints. Ordinary layer IDs remain stable.
+- `svd_method="fast"` supports native TorchTPU SVD and Gram eigenpairs when CUDA is unavailable and PyTorch detects a local TPU.
+
+### Changed
+
+- Randomized diagnostics reuse a shuffle for distance and soft-rank calculations. Setting both trap flags runs one analysis.
+- The CPU test workflow runs the standard suite and explicitly collects the legacy tests in `tests/test.py`.
+
+### Fixed
+
+- Full trap burden analysis uses the original singular-vector basis. Fast mode reuses the permuted basis. Cached trap and bulk selections are validated by layer before weight updates.
+- Failed Sharp MP fits no longer enter exponent averages. Missing ERG crossings return NaN. Zero matrices now retain valid zero norms and rank.
+- Partial spectra respect the selected SVD backend. Fast solvers handle gradient-tracking and bfloat16 tensors, and ambiguous signed eigenpairs trigger a CPU fallback.
+
+### Known limitations
+
+- The deprecated `conv2d_fft=True` path drops imaginary FFT coefficients before the SVD.
+- Sharp MP treats absolute trace-log sums below 1e-9 as zero. A crossing near zero can move by one rank.
+
 ## [0.8.3]
 Version bump to 0.8.3
 

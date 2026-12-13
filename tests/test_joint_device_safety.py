@@ -81,10 +81,9 @@ def test_dtype_and_kernel_arguments_use_requested_hardware(name):
     worker = DeviceResidual(polynomial, device, (3.,), [0., 0.], [1., 2.])
     assert worker.args[0].device.platform == (
         "cpu" if name == "jax_cpu" else name)
-    assert np.dtype(device.dtype).name == (
-        "float64" if name == "jax_cpu" and
-        bool(pytest.importorskip("jax").config.jax_enable_x64)
-        else "float32")
+    jax = pytest.importorskip("jax")
+    expected = "float64" if jax.config.jax_enable_x64 and name != "tpu" else "float32"
+    assert np.dtype(device.dtype).name == expected
     assert np.isfinite(worker([.25, .5])).all()
 
 

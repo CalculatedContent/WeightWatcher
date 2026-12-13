@@ -1,148 +1,86 @@
-# Correlation Trap Workflow (`analyze_traps` and `remove_traps`)
+# Correlation traps in WeightWatcher 0.9.0
 
-This guide explains how to use the new correlation-trap workflow that was recently merged into WeightWatcher.
+A correlation trap is a spectral spike that survives shuffling the entries of a weight matrix. Use `analyze(traps=True)` for a layer summary, `analyze_traps()` for individual candidates, and `remove_traps()` to ablate selected candidates in a randomized copy.
 
-> ⚠️ **Status note:** these features were **vibe coded** and are **not yet extensively tested**. Please validate outputs on your own models and use caution before applying them in production pipelines.
+## Screen layers
 
-## What these features do
-
-- `analyze_traps(...)` inspects selected layers and reports candidate correlation-trap modes.
-- `remove_traps(...)` removes selected trap modes from those layers and returns an updated model.
-- `randomize_model(...)` randomizes once and returns reusable state for faster ablation loops.
-
-These are intended as **public WeightWatcher APIs** on `ww.WeightWatcher`.
-
-Use this flow when you suspect a layer looks random except for isolated spikes (classic trap signature).
-
-## 1) Analyze trap candidates
+This example uses a small PyTorch layer with one deliberately large weight. The three examples run in order.
 
 ```python
+import torch
 import weightwatcher as ww
-import torchvision.models as models
 
-model = models.vgg19_bn(pretrained=True)
+torch.manual_seed(403)
+model = torch.nn.Sequential(torch.nn.Linear(16, 16, bias=False))
+with torch.no_grad():
+    model[0].weight[0, 0] = 10.0
+
 watcher = ww.WeightWatcher(model=model)
-
-trap_df = watcher.analyze_traps(
-    layers=[3, 5],
-    plot=True,
-    savefig="trap_images",
-    rng=123,
-)
-
-print(trap_df[["layer_id", "layer_name", "num_traps"]])
+layers = [1]
+summary = watcher.analyze(layers=layers, traps=True, plot=False)
+print(summary[["layer_id", "name", "num_traps", "max_rand_eval", "rand_distance"]])
 ```
 
-### Tips
+`traps=True` and `randomize=True` enable the same analysis. Either flag suffices. `num_traps` and `rand_num_spikes` report the same count. For fewer than 100 components, the randomized bulk fit pools five shuffles. The per-trap analysis below uses one permutation, so its count can differ.
 
-- Start with a small set of layers (`layers=[...]`) you already flagged with `analyze(randomize=True)`.
-- Set a fixed `rng` (int seed) for reproducibility.
-- Use `plot=True` + `savefig=...` to inspect before/after spectra artifacts.
+## Inspect candidates without caching
 
-## 2) Remove selected trap indices
-
-After identifying trap indices of interest, run:
+Set `return_artifacts=False` to get a DataFrame directly from the original model. An integer `rng` makes the permutation reproducible.
 
 ```python
-clean_model = watcher.remove_traps(
-    model=model,
-    layers=[3, 5],
-    trap_indices=[1],
-    seed=123,
-    pool=True,
-    plot=False,
+candidates = watcher.analyze_traps(
+    model=model, layers=layers, rng=123, return_artifacts=False, plot=False,
 )
+print(candidates[["layer_id", "name", "trap_index", "eval_perm", "mp_bulk_max"]])
 ```
 
-### Important behavior
+An empty table means no traps were detected. Each row identifies a candidate by `layer_id` and **1-based** `trap_index` within that layer. Compare its shuffled eigenvalue (`eval_perm`) with the fitted Marchenko–Pastur upper edge (`mp_bulk_max`). Set `plot=True, savefig="trap_images"` for plots.
 
-- `trap_indices` are **1-based trap IDs** reported by the trap analysis flow.
-- Current implementation is focused on supported layer/matrix paths used by the merged feature tests.
-- Always compare metrics before and after (`analyze`, `get_summary`, eval task metrics).
+## Cache the decomposition and remove one trap
 
-## 3) Recommended validation checklist
-
-Because this workflow is new and still stabilizing:
-
-1. Save baseline model metrics and downstream task scores.
-2. Run `analyze_traps(...)` with a fixed seed and inspect plots.
-3. Remove one trap at a time first (`trap_indices=[1]`, then iterate).
-4. Re-run WeightWatcher metrics and downstream evaluation.
-5. Keep a rollback path (checkpointed original model).
-
-## Minimal end-to-end sketch
+`randomize_model()` deep-copies the model and shuffles eligible matrices. The watcher now points to the randomized copy. Keep `pool` and `start_ids` consistent and restrict analysis to the layer IDs in the returned state. The default `return_artifacts=True` requires the randomized model and returns both the table and the updated state.
 
 ```python
-watcher = ww.WeightWatcher(model=model)
+from copy import deepcopy
 
-# Baseline
-baseline_details = watcher.analyze(plot=False)
-baseline_summary = watcher.get_summary(baseline_details)
-
-# Trap diagnostics
-trap_df = watcher.analyze_traps(layers=[3, 5], rng=123, plot=True, savefig="trap_images")
-
-# Trap removal (example: first detected trap mode)
-clean_model = watcher.remove_traps(model=model, layers=[3, 5], trap_indices=[1], seed=123)
-
-# Re-check
-clean_watcher = ww.WeightWatcher(model=clean_model)
-clean_details = clean_watcher.analyze(plot=False)
-clean_summary = clean_watcher.get_summary(clean_details)
+options = dict(pool=True, start_ids=0)
+shuffled, state = watcher.randomize_model(
+    model=model, layers=layers, rng=123, return_state=True, **options,
+)
+active = sorted(state["permuted_ids"])
+if not active:
+    print("No eligible layers were randomized.")
+else:
+    rows, state = watcher.analyze_traps(
+        randomized_model=shuffled, trap_state=state, layers=active,
+        return_artifacts=True, trap_burden=True, trap_burden_mode="fast",
+        bulk_mode_sample=10, plot=False, **options,
+    )
+    if rows.empty:
+        print("No traps detected.")
+    else:
+        selected = rows.iloc[[0]]
+        print(selected[["layer_id", "trap_index", "trap_variance_burden"]])
+        trial = deepcopy(shuffled)
+        ablated = watcher.remove_traps(
+            randomized_model=trial, trap_state=state, layers=active,
+            traps=selected, plot=False, **options,
+        )
+        assert ablated is trial
 ```
 
-If you find edge cases, please open an issue with model type, layer selection, and seed used.
+`remove_traps()` subtracts the selected rank-one components **in place** from the supplied randomized model. Its weights remain in shuffled order. The example keeps both the original model and the untouched shuffled baseline for comparison. For independent trials, copy that baseline again and reuse the matching state and rows. Cached removal reuses the singular vectors without another SVD.
 
-## Targeted unit tests
+## Interpret the diagnostics
 
-Use this exact command for the trap-analysis/trap-removal tests:
+- With `trap_burden=True`, the default `"fast"` mode measures overlaps in the permuted basis and samples bulk modes. Use `trap_burden_mode="full"` to compare unpermuted trap vectors with the original matrix’s singular vectors and compute the full bulk reference.
+- To include bulk controls, add `return_bulk_ids=True` to the cached analysis. Filter `rows[rows["mode_type"] == "trap"]` before selecting traps. Public `trap_id` and `bulk_id` start at 1 within each layer. `svd_mode_index` is zero-based.
+- To select trap 1 in layer 1 by ID, use `watcher.remove_modes({1: [1]}, mode_type="trap", randomized_model=deepcopy(shuffled), trap_state=state, plot=False)` when that ID exists. Use a separate call with `mode_type="bulk"` for bulk controls.
+
+## Focused tests
 
 ```bash
-pytest -q tests/test_analyze_traps.py tests/test_remove_traps.py
+python -m pytest -q tests/test_analyze_traps.py tests/test_remove_traps.py \
+    tests/test_remove_traps_validation.py tests/test_trap_ablation_workflow.py \
+    tests/test_trap_compute_efficiency.py tests/test_bulk_mode_ids.py
 ```
-
-> Note: the second path is `test_remove_traps.py` (not `.pyz`).
-
-## Fast randomized trap ablation workflow
-
-Use the new cached workflow to randomize once, analyze once, then remove traps without re-randomizing:
-
-```python
-randomized_model, trap_state = watcher.randomize_model(
-    model=model, layers=layers, rng=seed, return_state=True, pool=False
-)
-permuted_ids = trap_state["permuted_ids"]
-randomized_layers = sorted(permuted_ids.keys())
-
-trap_df, trap_state = watcher.analyze_traps(
-    randomized_model=randomized_model,
-    layers=randomized_layers,
-    trap_state=trap_state,
-    permuted_ids=permuted_ids,
-    return_artifacts=True,
-    trap_burden=True,
-    trap_burden_mode="fast",
-    bulk_mode_sample=10,
-    plot=False,
-    pool=False,
-)
-ablated_model = watcher.remove_traps(
-    randomized_model=randomized_model,
-    traps=trap_df.iloc[[0]],
-    trap_state=trap_state,
-    plot=False,
-    pool=False,
-)
-```
-
-Warning: `trap_burden_mode="fast"` uses approximate overlap and bulk-reference metrics for speed. Use `trap_burden_mode="full"` for expensive original-basis diagnostics.
-
-### Why this is faster (and how to avoid long runs)
-
-- Reuse `randomized_model` + `trap_state` across iterative removals instead of re-running full randomization.
-- Set `return_artifacts=True` in `analyze_traps(...)` and pass that same `trap_state` into `remove_traps(...)` so trap artifacts are cached and reused.
-- Use matching `pool/start_ids/layers` between `randomize_model(...)` and `analyze_traps(...)`.
-- Use `layers=sorted(trap_state["permuted_ids"].keys())` and do **not** analyze non-randomized layers in cached mode.
-- Cached workflow (`trap_state`/`permuted_ids`/`return_artifacts`) requires `randomized_model=...`.
-- Use `trap_burden_mode="fast"` and a small `bulk_mode_sample` during exploration; switch to `"full"` only for final verification.
-- Restrict analysis to a small `layers=[...]` subset first, then expand after confirming expected behavior.

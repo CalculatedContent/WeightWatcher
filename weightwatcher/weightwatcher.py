@@ -3155,16 +3155,32 @@ class WeightWatcher:
             params = DEFAULT_PARAMS.copy()
 
         plot = params[PLOT]
-        if params.get(PL_PACKAGE) == SHARP_MP_POWERLAW_PACKAGE:
-            from .WW_sharp_mp import sharp_mp_erg
+        if params.get(PL_PACKAGE) in JOINT_POWERLAW_PACKAGES:
+            from .WW_sharp_mp import sharp_mp_erg, frobenius_erg
 
             # The fit has already run. Use its onset, not the smallest
             # posterior-selected eigenvalue or an independently fitted MLE.
-            onset = getattr(ww_layer, 'sharp_mp_tail_onset', getattr(ww_layer, 'xmin', np.nan))
-            values = sharp_mp_erg(
-                ww_layer.evals, getattr(ww_layer, 'alpha', np.nan),
-                onset, getattr(ww_layer, 'num_pl_spikes', -1),
-                omit_top=getattr(ww_layer, 'sharp_mp_omitted_top', 0))
+            silverstein = params.get(PL_PACKAGE) == SILVERSTEIN_POWERLAW_PACKAGE
+            prefix = 'silverstein' if silverstein else 'sharp_mp'
+            onset = (getattr(ww_layer, 'silverstein_population_onset', np.nan)
+                     if silverstein else getattr(ww_layer, 'sharp_mp_tail_onset',
+                                                getattr(ww_layer, 'xmin', np.nan)))
+            k = getattr(ww_layer, 'num_pl_spikes', -1)
+            omit = getattr(ww_layer, prefix + '_omitted_top', 0)
+            alpha = getattr(ww_layer, 'alpha', np.nan)
+            values = sharp_mp_erg(ww_layer.evals, alpha, onset, k, omit_top=omit)
+            values.update(num_ERG_spikes_new=values['num_ERG_spikes'],
+                          ERG_gap_new=values['ERG_gap'])
+            retained = k + omit if k > 0 and alpha > 1 else np.nan
+            values.update(frobenius_erg(ww_layer.evals, retained))
+            if silverstein:
+                # Sensitivity only: empirical rank cutoff is not a fitted
+                # population onset. Neither is an independently derived ERG law.
+                empirical = sharp_mp_erg(ww_layer.evals, alpha,
+                    getattr(ww_layer, 'silverstein_empirical_cutoff', np.nan),
+                    k, omit_top=omit)
+                values.update(ERG_gap_new_empirical_cutoff=empirical['ERG_gap'],
+                              num_ERG_spikes_new_empirical_cutoff=empirical['num_ERG_spikes'])
             if plot and np.isfinite(values['detX_num']):
                 log_scale = values['sharp_mp_erg_log_scale']
                 x = np.asarray(ww_layer.evals, dtype=np.float64)
@@ -3173,6 +3189,9 @@ class WeightWatcher:
                 log_cut = np.log10(values['detX_val_unrescaled'])
             else:
                 plot = False
+            if silverstein:
+                values['silverstein_erg_log_scale'] = values.pop('sharp_mp_erg_log_scale')
+                values['silverstein_erg_retained'] = values.pop('sharp_mp_erg_retained')
         else:
             evals, Wscale = rescale_eigenvalues(ww_layer.evals)
             detX_num, detX_idx = detX_constraint(evals, rescale=False)
@@ -3258,11 +3277,14 @@ class WeightWatcher:
         pl_package = params[PL_PACKAGE]
         fit_options = {}
         sharp_mp_details = {}
-        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+        if pl_package in JOINT_POWERLAW_PACKAGES:
             # A pooled or partial spectrum is not the ESD of a single matrix.
             mats = ww_layer.Wmats
             shape = np.shape(mats[0]) if isinstance(mats, list) and len(mats) == 1 else ()
-            fit_options.update(matrix_shape=shape, sharp_mp_details=sharp_mp_details)
+            details_key = ('silverstein_details' if pl_package == SILVERSTEIN_POWERLAW_PACKAGE
+                           else 'sharp_mp_details')
+            fit_options.update(matrix_shape=shape, pl_backend=params.get(PL_BACKEND, 'cpu'),
+                               **{details_key: sharp_mp_details})
 
         alpha, Lambda, xmin, xmax, D, sigma, num_pl_spikes, num_fingers, raw_alpha, status, warning = \
             self.fit_powerlaw(evals, xmin=xmin, xmax=xmax, plot=plot, layer_name=layer_name, layer_id=layer_id, \
@@ -3476,7 +3498,8 @@ class WeightWatcher:
                 inverse = False,
                 include_moe_experts=False,
                 vector_entropy_thresholds=None,
-                traps=False
+                traps=False,
+                pl_backend='cpu'
                 ):
         """
         Analyze the weight matrices of a model.
@@ -3606,13 +3629,20 @@ class WeightWatcher:
            Start layer id counter at 0 or 1
            Only can be reset for PyTorch models, used when the layer_id=0 is undesirable
            
-        pl_package: 'ww' (default) | 'powerlaw' | 'sharp_mp'
+        pl_package: 'ww' (default) | 'powerlaw' | 'sharp_mp' | 'silverstein'
            'sharp_mp' opts into the experimental joint MP/Pareto slope fit.
            It requires one complete matrix ESD (at least 12 positive modes)
            and estimates the tail onset and effective MP aspect ratio jointly.
            With ERG=True or detX=True, sharp_mp uses the first downward
            trace-log crossing at scale xmin * exp(1 / (alpha - 1)).
+           'silverstein' fits a correlated population covariance density;
+           alpha and population onset are latent population parameters.
+           Both joint fits report old and new ERG gaps when enabled.
            The default MLE and the PyPI powerlaw backend are unchanged.
+
+        pl_backend: 'cpu' (default) | 'gpu' | 'tpu' | 'auto' | 'jax_cpu'
+           Fit objective/Jacobian device for the two joint estimators, independent
+           of svd_method. JAX is optional; explicit devices never silently fall back.
            
         xmax: None | -1 | -2 ... |  'force'
            If 'force', resets the powerlaw_package to 'powerlaw'
@@ -3697,6 +3727,7 @@ class WeightWatcher:
         #params[SAVEDIR] = savedir
         
         params[PL_PACKAGE] = pl_package
+        params[PL_BACKEND] = pl_backend
         params[XMAX] = xmax
         
         params[PEFT] = peft
@@ -4743,7 +4774,7 @@ class WeightWatcher:
         for metric in metrics:
             if metric in columns:
                 values = details[metric]
-                if ("sharp_mp_error" in columns and "status" in columns
+                if (("sharp_mp_error" in columns or "silverstein_error" in columns) and "status" in columns
                         and metric in ("alpha", "alpha_weighted", "log_alpha_norm")):
                     values = values[details["status"] != FAILED]
                 summary[metric] = values.mean()
@@ -5014,7 +5045,7 @@ class WeightWatcher:
             valid = False
             
         pl_package = params[PL_PACKAGE]
-        if pl_package not in [POWERLAW_PACKAGE, WW_POWERLAW_PACKAGE, SHARP_MP_POWERLAW_PACKAGE]:
+        if pl_package not in (POWERLAW_PACKAGE, WW_POWERLAW_PACKAGE) + JOINT_POWERLAW_PACKAGES:
             logger.fatal(f"Powerlaw Package not valid={pl_package}, default is {DEFAULT_POWERLAW_PACKAGE}")
             valid = False
             
@@ -5034,11 +5065,16 @@ class WeightWatcher:
                 logger.fatal(f"{PL_PACKAGE} only supports PowerLaw fits, but {FIT}={fit_type}")
                 valid = False
                 
-        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+        from .WW_fit_backends import BACKENDS
+        backend = params.get(PL_BACKEND, 'cpu')
+        if backend not in BACKENDS or (pl_package not in JOINT_POWERLAW_PACKAGES and backend != 'cpu'):
+            logger.warning('Invalid or unsupported power-law fit backend: %s', backend)
+            valid = False
+        if pl_package in JOINT_POWERLAW_PACKAGES:
             if (fit_type not in [PL, POWER_LAW] or xmax == XMAX_FORCE or
                     fix_fingers or params.get(XMIN_MAX) is not None or
                     params.get(INVERSE) or params.get(INTRA)):
-                logger.warning('sharp_mp supports automatic pure Pareto onset on a complete ESD; '
+                logger.warning('Joint fits require automatic onset on a complete ESD; '
                                'fixed/clipped cutoff, forced xmax, inverse and intra are unsupported')
                 valid = False
         #if ((xmax is None) or (xmax is False) or (xmax!=FORCE) or (isinstance(xmax, int))) and fix_fingers in [XMIN_PEAK, CLIP_XMAX]:
@@ -5227,7 +5263,7 @@ class WeightWatcher:
         
 
     def _fit_sharp_mp_powerlaw(self, evals, matrix_shape, xmax, plot, layer_name,
-                               plot_id, savedir, savefig, details):
+                               plot_id, savedir, savefig, details, backend='cpu'):
         """Adapt the experimental joint slope fit to the legacy fit tuple."""
         from .WW_sharp_mp import fit_sharp_mp, mixture_density
 
@@ -5243,6 +5279,7 @@ class WeightWatcher:
             "sharp_mp_overlap": np.nan, "sharp_mp_count_above_onset": -1,
             "sharp_mp_posterior_k": -1, "sharp_mp_top_k": -1,
             "sharp_mp_omitted_top": 0,
+            "pl_backend_used": "unresolved", "pl_fit_precision": "",
         })
 
         if xmax is None or xmax is False:
@@ -5257,13 +5294,14 @@ class WeightWatcher:
         try:
             if omit_top > len(evals) / 2:
                 raise ValueError("Cannot omit more than half the spectrum")
-            row = fit_sharp_mp(evals, matrix_shape, omit_top=omit_top)
+            row = fit_sharp_mp(evals, matrix_shape, omit_top=omit_top, backend=backend)
         except (ValueError, FloatingPointError, OverflowError) as err:
             details["sharp_mp_error"] = str(err)
             logger.warning("Sharp MP fit failed: %s", err)
             return failed
 
         details.update({
+            "pl_backend_used": row["fit_backend"], "pl_fit_precision": row["fit_precision"],
             "sharp_mp_converged": row["converged"],
             "sharp_mp_candidate_alpha": row["alpha"],
             "sharp_mp_alpha_at_bound": row["alpha_at_bound"],
@@ -5322,12 +5360,80 @@ class WeightWatcher:
         return (alpha, -1, xmin, row["xmax"], D, np.nan, row["posterior_k"],
                 0, -1, SUCCESS, warning)
 
+    def _fit_silverstein_powerlaw(self, evals, matrix_shape, xmax, plot, layer_name,
+                                  plot_id, savedir, savefig, details, backend='cpu'):
+        """Adapt the correlated population fit without relabeling its onset."""
+        from .WW_silverstein import fit_silverstein
+
+        if details is None:
+            details = {}
+        details.update({
+            'silverstein_converged': False, 'silverstein_error': '',
+            'silverstein_population_alpha': np.nan,
+            'silverstein_alpha_at_bound': False,
+            'silverstein_population_scale': np.nan,
+            'silverstein_population_onset': np.nan,
+            'silverstein_population_fraction': np.nan,
+            'silverstein_population_k': -1,
+            'silverstein_empirical_cutoff': np.nan,
+            'silverstein_q': np.nan, 'silverstein_cdf_ks': np.nan,
+            'silverstein_cdf_rmse': np.nan, 'silverstein_score': np.nan,
+            'silverstein_omitted_top': 0,
+            'pl_backend_used': 'unresolved', 'pl_fit_precision': '',
+        })
+        if xmax is None or xmax is False:
+            omit = 0
+        elif isinstance(xmax, numbers.Integral) and not isinstance(xmax, bool) and xmax:
+            omit = abs(int(xmax))
+        else:
+            raise ValueError('silverstein xmax must be None or a nonzero integer')
+        details['silverstein_omitted_top'] = omit
+        failed = (-1, -1, -1, -1, -1, np.nan, -1, 0, -1, FAILED, '')
+        try:
+            row = fit_silverstein(evals, matrix_shape, omit_top=omit, backend=backend)
+        except (ValueError, FloatingPointError, OverflowError) as exc:
+            details['silverstein_error'] = str(exc)
+            logger.warning('Silverstein fit failed: %s', exc)
+            return failed
+
+        for key in ('converged', 'population_alpha', 'alpha_at_bound',
+                    'population_scale', 'population_onset', 'population_fraction',
+                    'empirical_cutoff', 'q', 'cdf_ks', 'cdf_rmse', 'score'):
+            details['silverstein_' + key] = row[key]
+        details.update(silverstein_population_k=row['k'],
+                       pl_backend_used=row['fit_backend'],
+                       pl_fit_precision=row['fit_precision'])
+        if not row['converged'] or row['k'] < 2:
+            details['silverstein_error'] = ('Solver did not converge' if not row['converged']
+                                             else 'Insufficient candidate population tail modes')
+            return failed
+        if plot:
+            x = np.sort(np.asarray(evals, dtype=float))[::-1][omit:][::-1]
+            plt.step(x, np.arange(1, len(x) + 1) / len(x), where='post', label='Empirical CDF')
+            z, F = row['cdf_x'], row['cdf']
+            mask = (z > 0) & (z >= x[0] * .5) & (z <= x[-1] * 2)
+            plt.plot(z[mask], F[mask], label='Silverstein CDF')
+            plt.axvline(row['empirical_cutoff'], color='red', linestyle='--',
+                        label='Empirical rank cutoff')
+            plt.xscale('log')
+            plt.title('Silverstein: {} (population alpha={:.3f})'.format(layer_name, row['alpha']))
+            plt.legend()
+            if savefig:
+                save_fig(plt, 'esd', plot_id, savedir)
+            plt.show()
+            plt.clf()
+        # D is full-spectrum KS, not a tail KS; xmin is the empirical top-k
+        # cutoff for vector classification, not the population onset.
+        return (row['alpha'], -1, row['empirical_cutoff'], row['xmax'],
+                row['cdf_ks'], np.nan, row['k'], 0, -1, SUCCESS, '')
+
     def fit_powerlaw(self, evals, xmin=None, xmax=None, plot=True, layer_name="", layer_id=0, plot_id=0, \
                      sample=False, sample_size=None,  savedir=DEF_SAVE_DIR, savefig=True, \
                      thresh=EVALS_THRESH,\
                      fix_fingers=False, finger_thresh=DEFAULT_FINGER_THRESH, xmin_max=None, max_fingers=DEFAULT_MAX_FINGERS, \
                      fit_type=POWER_LAW, pl_package=WW_POWERLAW_PACKAGE,
-                     matrix_shape=None, sharp_mp_details=None):
+                     matrix_shape=None, sharp_mp_details=None,
+                     silverstein_details=None, pl_backend='cpu'):
         """Fit eigenvalues to powerlaw or truncated_power_law
         
             if xmin is 
@@ -5342,15 +5448,20 @@ class WeightWatcher:
                      
          """
          
-        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+        if pl_package in JOINT_POWERLAW_PACKAGES:
             if matrix_shape is None:
-                raise ValueError('matrix_shape is required for sharp_mp')
+                raise ValueError('matrix_shape is required for joint fits')
             if (fit_type not in [PL, POWER_LAW] or xmin not in (None, -1) or
                     xmin_max is not None or fix_fingers or sample):
-                raise ValueError('sharp_mp requires automatic onset, no finger clipping or sampling')
+                raise ValueError('Joint fits require automatic onset, no finger clipping or sampling')
+            if pl_package == SILVERSTEIN_POWERLAW_PACKAGE:
+                return self._fit_silverstein_powerlaw(evals, matrix_shape, xmax, plot,
+                    layer_name, plot_id, savedir, savefig, silverstein_details, backend=pl_backend)
             return self._fit_sharp_mp_powerlaw(evals, matrix_shape, xmax, plot,
                                               layer_name, plot_id, savedir, savefig,
-                                              sharp_mp_details)
+                                              sharp_mp_details, backend=pl_backend)
+        if pl_backend != 'cpu':
+            raise ValueError('pl_backend is only supported for sharp_mp and silverstein')
 
         status = None
         
@@ -5757,7 +5868,7 @@ class WeightWatcher:
         
         # TODO: check formula
         alpha = ww_layer.alpha
-        if spectral_norm == 0 or (params.get(PL_PACKAGE) == SHARP_MP_POWERLAW_PACKAGE and ww_layer.status == FAILED):
+        if spectral_norm == 0 or (params.get(PL_PACKAGE) in JOINT_POWERLAW_PACKAGES and ww_layer.status == FAILED):
             # The legacy -1 sentinel is not a fitted exponent.
             alpha_weighted = log_alpha_norm = np.nan
         else:
@@ -6403,7 +6514,8 @@ class WeightWatcher:
 
     def analyze_vectors(self, model=None, layers=[], min_evals=DEFAULT_MIN_EVALS, max_evals=DEFAULT_MAX_EVALS,
                         plot=True, savefig=DEF_SAVE_DIR, channels=None, svd_method=FAST_SVD,
-                        pl_package=WW_POWERLAW_PACKAGE, fit_tail=True, vector_entropy_thresholds=None):
+                        pl_package=WW_POWERLAW_PACKAGE, fit_tail=True, vector_entropy_thresholds=None,
+                        pl_backend='cpu'):
         """Return one row per paired singular mode for the selected layers.
 
         U and V refer to the rows and columns of each matrix in Wmats,
@@ -6417,7 +6529,7 @@ class WeightWatcher:
         params = DEFAULT_PARAMS.copy()
         params.update({SAVEFIG: savefig, PLOT: plot, MIN_EVALS: min_evals,
                        MAX_EVALS: max_evals, CHANNELS_STR: channels, LAYERS: layers,
-                       SVD_METHOD: svd_method, PL_PACKAGE: pl_package,
+                       SVD_METHOD: svd_method, PL_PACKAGE: pl_package, PL_BACKEND: pl_backend,
                        'vector_entropy_thresholds': _vector_thresholds(vector_entropy_thresholds)})
         if not WeightWatcher.valid_params(params):
             raise ValueError("Invalid analyze_vectors parameters")

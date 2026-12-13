@@ -2,7 +2,7 @@ name: WeightWatcher CPU tests
 
 on:
   push:
-    branches: [feature/tpu-spectral-solvers, feature/silverstein-accelerated-erg]
+    branches: [master, feature/tpu-spectral-solvers, feature/silverstein-accelerated-erg]
   workflow_dispatch:
 
 permissions:

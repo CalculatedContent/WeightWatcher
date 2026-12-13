@@ -47,7 +47,7 @@ jobs:
           python -m pip install "pytest>=8,<10" numpy==1.26.4 scipy==1.13.1 "pandas<3" "matplotlib<3.10" scikit-learn==1.5.2 powerlaw==1.5 "jax==0.4.38" -e .
       - name: Numerical tests, API examples and slope regressions
         run: |
-          python -m pytest tests/test_joint_fit_backends.py tests/test_sharp_mp.py tests/test_sharp_mp_erg.py tests/test_sharp_mp_numerics.py tests/test_sharp_mp_regressions.py -v -ra --tb=short --junitxml=joint-results.xml
+          python -m pytest tests/test_joint_fit_backends.py tests/test_joint_device_safety.py tests/test_silverstein_extended.py tests/test_sharp_mp.py tests/test_sharp_mp_erg.py tests/test_sharp_mp_numerics.py tests/test_sharp_mp_regressions.py -v -ra --tb=short --junitxml=joint-results.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -72,7 +72,7 @@ jobs:
           python -m pip install -e . pytest
       - name: Test actual device fit kernels without CPU fallback
         run: |
-          python -m pytest tests/test_joint_fit_backends.py -v -ra --tb=short --junitxml=native-results.xml
+          python -m pytest tests/test_joint_fit_backends.py tests/test_joint_device_safety.py tests/test_silverstein_extended.py -v -ra --tb=short --junitxml=native-results.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:

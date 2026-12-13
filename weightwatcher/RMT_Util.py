@@ -210,7 +210,7 @@ if torch is not None and not _cuda_available:
         _accelerator = torch.accelerator.current_accelerator(check_available=True)
         if _accelerator is not None and _accelerator.type == "tpu":
             _tpu_device = torch.device("tpu", torch.accelerator.current_device_index())
-    except (ImportError, RuntimeError, OSError) as exc:
+    except (ImportError, RuntimeError, OSError, AttributeError, TypeError) as exc:
         logger.info("TorchTPU backend unavailable: %s", exc)
 
 if _cuda_available:
@@ -303,7 +303,10 @@ elif _tpu_device is not None:
         U *= signs[..., None, :]
         U -= V
         residual = S * np.linalg.norm(U, axis=-2)
-        tolerance = 1e-5 * np.max(S, axis=-1, keepdims=True, initial=0)
+        # A large leading value must not hide a smaller mixed +/- pair.
+        # Allow arbitrary null-space bases at the solver's roundoff scale.
+        scale = np.max(S, axis=-1, keepdims=True, initial=0)
+        tolerance = np.maximum(1e-5 * S, 2 * np.finfo(S.dtype).eps * scale)
         if np.any(residual > tolerance):
             # Opposite eigenvalues of equal magnitude can mix in an SVD basis.
             logger.info("Using CPU eigh for unresolved signed TPU eigenpairs")
@@ -387,8 +390,12 @@ def svd_reduced(W, method=ACCURATE_SVD):
     assert method in (ACCURATE_SVD, FAST_SVD), method
     if method == FAST_SVD and _cuda_available:
         with torch.no_grad():
-            dtype = np.complex64 if np.iscomplexobj(W) else np.float32
-            M = torch.as_tensor(np.asarray(W, dtype=dtype, order="C"), device="cuda")
+            if torch.is_tensor(W):
+                dtype = torch.complex64 if W.is_complex() else torch.float32
+                M = W.detach().to(device="cuda", dtype=dtype)
+            else:
+                dtype = np.complex64 if np.iscomplexobj(W) else np.float32
+                M = torch.as_tensor(np.asarray(W, dtype=dtype, order="C"), device="cuda")
             return tuple(t.cpu().numpy() for t in torch.linalg.svd(M, full_matrices=False))
     if method == FAST_SVD and _tpu_device is not None:
         return tuple(t.numpy(force=True) for t in torch.linalg.svd(

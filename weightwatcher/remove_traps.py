@@ -62,6 +62,55 @@ def _resolve_bulk_ids_to_svd_indices(layer_id, bulk_ids, trap_state):
     return out
 
 
+def _validate_cached_traps(layer_id, rows, artifacts):
+    """Check all selected rows against the cache before modifying any layer."""
+    for _, row in rows.iterrows():
+        idx = int(row["trap_index"])
+        if not 1 <= idx <= len(artifacts):
+            raise ValueError(f"trap_index {idx} out of range for cached artifacts in layer {layer_id}")
+        art = artifacts[idx - 1]
+        for field in ("trap_mode_index", "sigma_perm", "permute_fingerprint"):
+            value = row.get(field)
+            if pd.isna(value):
+                continue
+            expected = art.get(field)
+            if field == "sigma_perm":
+                matches = expected is not None and np.isclose(float(value), float(expected))
+            elif field == "trap_mode_index":
+                matches = expected is not None and int(value) == int(expected)
+            else:
+                matches = str(value) == str(expected)
+            if not matches:
+                raise ValueError(f"Trap identity mismatch layer_id={layer_id}, trap_index={idx}: {field}")
+        if art.get("T_perm") is None and any(art.get(k) is None for k in
+                                             ("sigma_perm", "u_trap_perm", "v_trap_perm")):
+            raise ValueError(f"Missing trap artifact tensor for layer_id={layer_id}, trap_index={idx}")
+
+
+def _prepare_bulk_removal(bulk_ids_by_layer, trap_state):
+    """Resolve all selected modes before any layer weights are replaced."""
+    if trap_state is None:
+        raise ValueError("bulk removal requires trap_state from analyze_traps(..., return_bulk_ids=True, return_artifacts=True)")
+    plan = {}
+    for layer_id, ids in (bulk_ids_by_layer or {}).items():
+        lid = int(layer_id)
+        layer = trap_state.get("layers", {}).get(lid)
+        if not isinstance(layer, dict):
+            raise ValueError(f"unknown layer_id for bulk ids: {layer_id}")
+        if ids is None or len(ids) == 0:
+            continue
+        U, S, Vh = layer.get("U_perm"), layer.get("S_perm"), layer.get("Vh_perm")
+        if U is None or S is None or Vh is None:
+            raise ValueError("requested mode not available because SVD/MP state was not retained")
+        indices = _resolve_bulk_ids_to_svd_indices(lid, ids, trap_state)
+        rank = min(len(S), U.shape[1], Vh.shape[0])
+        if any(i < 0 or i >= rank for i in indices):
+            raise ValueError(f"bulk mode outside cached SVD for layer_id {lid}")
+        # Both integer and JSON string keys may refer to the same layer.
+        plan.setdefault(lid, set()).update(indices)
+    return plan
+
+
 def _normalize_trap_rng(rng=None, seed=None):
     """Normalize trap permutation RNG to a reproducible numpy RandomState."""
     if rng is not None and seed is not None:
@@ -309,13 +358,11 @@ def _trap_indices_from_traps_df(traps):
 def remove_traps(ww, randomized_model=None, layers=[], trap_indices=None, traps=None, seed=None, rng=None, pool=True, plot=True,
                  verify_traps=False, return_analyze=False, start_ids=DEFAULT_START_ID, svd_method=FAST_SVD,
                  base_model=None, peft=DEFAULT_PEFT, trap_state=None, trap_artifacts=None, bulk_ids_by_layer=None, mode_type="trap"):
-    if trap_indices is not None and bulk_ids_by_layer is not None:
+    bulk = mode_type == "bulk" or bulk_ids_by_layer is not None
+    if bulk and (trap_indices is not None or traps is not None):
         raise ValueError("Pass either trap_indices/traps or bulk_ids_by_layer, not both.")
-    if isinstance(bulk_ids_by_layer, dict) and trap_state is not None:
-        # Unknown layers never reach the iterator. Check before changing any weights.
-        for layer_id in bulk_ids_by_layer:
-            if int(layer_id) not in trap_state.get("layers", {}):
-                raise ValueError(f"unknown layer_id for bulk ids: {layer_id}")
+    if bulk:
+        bulk_plan = _prepare_bulk_removal(bulk_ids_by_layer, trap_state)
     # PR359 compatibility path: passing traps=<DataFrame> instead of trap_indices=[...]
     if trap_indices is None and traps is not None:
         trap_indices = _trap_indices_from_traps_df(traps)
@@ -346,42 +393,41 @@ def remove_traps(ww, randomized_model=None, layers=[], trap_indices=None, traps=
     layer_iterator = ww.make_layer_iterator(model=ww.model, layers=layers, params=params, base_model=base_model)
     verify_rows = []
     traps_df = pd.DataFrame(traps) if traps is not None else None
-    requested_trap_indices = trap_indices
+    trap_plan = None
+    if traps_df is not None and "layer_id" in traps_df.columns:
+        if "trap_index" not in traps_df.columns:
+            raise ValueError("traps DataFrame must include trap_index")
+        trap_plan = {}
+        for lid, rows in traps_df.groupby(traps_df["layer_id"].astype(int)):
+            rows = rows.dropna(subset=["trap_index"])
+            indices = sorted(set(rows["trap_index"].astype(int)))
+            if not indices:
+                continue
+            if trap_state is not None:
+                layer = trap_state.get("layers", {}).get(lid)
+                if layer is None:
+                    raise ValueError(f"unknown layer_id for trap ids: {lid}")
+                artifacts = trap_artifacts if trap_artifacts is not None else layer.get("artifacts", [])
+                _validate_cached_traps(lid, rows, artifacts)
+            trap_plan[lid] = rows, indices
+
     for ww_layer in layer_iterator:
         if not ww_layer.skipped and ww_layer.has_weights:
-            layer_traps = None
-            if traps_df is not None and "layer_id" in traps_df.columns:
-                layer_traps = traps_df[traps_df["layer_id"].astype(int) == int(ww_layer.layer_id)].copy()
-                if len(layer_traps) > 0:
-                    if "trap_index" in layer_traps.columns:
-                        selected_from_rows = sorted(set(layer_traps["trap_index"].dropna().astype(int).tolist()))
-                    else:
-                        raise ValueError("traps DataFrame must include trap_index")
-                else:
-                    selected_from_rows = None
-            else:
-                selected_from_rows = None
-
-            layer_selected_trap_indices = selected_from_rows if selected_from_rows is not None else requested_trap_indices
-
-            if mode_type == "bulk" or bulk_ids_by_layer is not None:
-                if trap_state is None:
-                    raise ValueError("bulk removal requires trap_state from analyze_traps(..., return_bulk_ids=True, return_artifacts=True)")
-                lid = int(ww_layer.layer_id)
-                selected_bulk_ids = None
-                if isinstance(bulk_ids_by_layer, dict):
-                    selected_bulk_ids = bulk_ids_by_layer.get(lid, bulk_ids_by_layer.get(str(lid)))
-                if not selected_bulk_ids:
+            lid = int(ww_layer.layer_id)
+            layer_traps, layer_selected_trap_indices = None, trap_indices
+            if trap_plan is not None:
+                if lid not in trap_plan:
                     continue
-                layer_state = trap_state.get("layers", {}).get(lid)
-                if not isinstance(layer_state, dict):
-                    raise ValueError(f"unknown layer_id {lid}")
-                U = layer_state.get("U_perm"); S = layer_state.get("S_perm"); Vh = layer_state.get("Vh_perm")
-                if U is None or S is None or Vh is None:
-                    raise ValueError("requested mode not available because SVD/MP state was not retained")
-                svd_indices = _resolve_bulk_ids_to_svd_indices(lid, selected_bulk_ids, trap_state)
+                layer_traps, layer_selected_trap_indices = trap_plan[lid]
+
+            if bulk:
+                svd_indices = bulk_plan.get(lid)
+                if not svd_indices:
+                    continue
+                layer_state = trap_state["layers"][lid]
+                U, S, Vh = layer_state["U_perm"], layer_state["S_perm"], layer_state["Vh_perm"]
                 old_W = ww_layer.Wmats[0]; new_W = old_W.copy()
-                for j in svd_indices:
+                for j in sorted(svd_indices):
                     new_W = new_W - float(S[j]) * np.outer(U[:, j], Vh[j, :])
                 ww.replace_layer_weights(ww_layer.layer_id, ww_layer.framework_layer, new_W)
                 ww_layer.Wmats = [new_W]
@@ -399,23 +445,12 @@ def remove_traps(ww, randomized_model=None, layers=[], trap_indices=None, traps=
                     selected_trap_indices = [int(a["trap_index"]) for a in cached_artifacts]
                 trace_event("remove_traps_cached_start", phase="remove_traps", layer_id=int(ww_layer.layer_id), selected_trap_indices=list(selected_trap_indices), cached=True)
                 old_W = ww_layer.Wmats[0]; new_W = old_W.copy()
-                selected_rows = layer_traps if layer_traps is not None and len(layer_traps) > 0 else None
                 used_t_perm = 0
                 rebuilt_t_perm = 0
                 for idx in selected_trap_indices:
                     if idx < 1 or idx > len(cached_artifacts):
                         raise ValueError(f"trap_index {idx} out of range for cached artifacts in layer {ww_layer.layer_id}")
                     art = cached_artifacts[idx - 1]
-                    if selected_rows is not None and "trap_index" in selected_rows.columns:
-                        trow = selected_rows[selected_rows["trap_index"].astype(int) == int(idx)]
-                        if len(trow) == 1:
-                            trow = trow.iloc[0]
-                            if "trap_mode_index" in trow and pd.notna(trow.get("trap_mode_index")) and int(trow["trap_mode_index"]) != int(art["trap_mode_index"]):
-                                raise ValueError(f"Trap identity mismatch layer_id={ww_layer.layer_id}, trap_index={idx}: trap_mode_index")
-                            if "sigma_perm" in trow and pd.notna(trow.get("sigma_perm")) and not np.isclose(float(trow["sigma_perm"]), float(art["sigma_perm"])):
-                                raise ValueError(f"Trap identity mismatch layer_id={ww_layer.layer_id}, trap_index={idx}: sigma_perm")
-                            if "permute_fingerprint" in trow and pd.notna(trow.get("permute_fingerprint")) and str(trow["permute_fingerprint"]) != str(art.get("permute_fingerprint")):
-                                raise ValueError(f"Trap identity mismatch layer_id={ww_layer.layer_id}, trap_index={idx}: permute_fingerprint")
                     T_perm = art.get("T_perm", None)
                     if T_perm is None:
                         sigma_perm = art.get("sigma_perm", None)

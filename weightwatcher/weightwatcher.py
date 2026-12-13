@@ -479,7 +479,8 @@ class PyStateDictLayer(FrameworkLayer):
                
             has_weight = any(key.endswith(".weight") for key in layer_map)
             if not has_weight:
-                layer_names = [f"{x}.weight" for x in layer_map]
+                # A packed-only shard has raw tensor keys, not layer prefixes.
+                layer_names = [f"{x}.weight" for x in layer_map if f"{x}.weight" in model_state_dict]
             else:
                 layer_names = layer_map
                  
@@ -618,7 +619,9 @@ class PyStateDictDir(PyStateDictLayer):
         layer_map = []
 
         layer_map_filename = None
-        filenames = glob.glob(fileglob.replace("safetensors", "layer_map"))
+        # Only replace the extension. The model directory may contain "safetensors".
+        prefix = fileglob.rsplit("safetensors", 1)[0]
+        filenames = glob.glob(prefix + "layer_map")
         if len(filenames)==1:
             layer_map_filename = filenames[0]
         elif len(filenames)>1:
@@ -626,7 +629,7 @@ class PyStateDictDir(PyStateDictLayer):
             
         weight_map = []
         weight_map_filename = None
-        filenames = glob.glob(fileglob.replace("safetensors", ".safetensors.index.json"))
+        filenames = glob.glob(prefix + ".safetensors.index.json")
         if len(filenames)==1:
             weight_map_filename = filenames[0]
         elif len(filenames)>1:
@@ -732,21 +735,24 @@ class PyStateDictDir(PyStateDictLayer):
                         
             
             elif (layer_map is None or len(layer_map)==0) and format==MODEL_FILE_FORMATS.SAFETENSORS:
-                for state_dict_filename in sorted(glob.glob(fileglob)):
+                filenames = sorted(glob.glob(fileglob))
+                next_expert_id = start_id
+                for state_dict_filename in filenames:
                     logger.info(f"loading {state_dict_filename}")
                     state_dict = SafeTensorDict(state_dict_filename)
-                    #with safe_open(state_dict_filename, framework="pt", device='cpu') as f:
-                    #    for layer_name in f.keys():
-                    #        state_dict[layer_name] = f.get_tensor(layer_name)
-                    #logger.info(f"Read safetensors file: {state_dict_filename}, len={len(state_dict)}")
-
-                    # Yield individual layers
-                    current_start_id += num_layers_yielded 
-                    sub_layer_iter = PyStateDictLayer.get_layer_iterator(
-                        state_dict, start_id=current_start_id, include_moe_experts=include_moe_experts)
-                    for layer in sub_layer_iter:
-                        num_layers_yielded += 1  # Increment the counter
+                    # Keep the existing ordinary IDs across all shards.
+                    current_start_id += num_layers_yielded
+                    for layer in PyStateDictLayer.get_layer_iterator(state_dict, start_id=current_start_id):
+                        num_layers_yielded += 1
+                        next_expert_id = layer.layer_id + 1
                         yield layer
+                if include_moe_experts:
+                    # Reopen one shard at a time, without retaining every file handle.
+                    for filename in filenames:
+                        state_dict = SafeTensorDict(filename)
+                        for layer in state_dict.moe_layers(state_dict.keys(), next_expert_id):
+                            next_expert_id += 1
+                            yield layer
                         
             else:  # format is PYTORCH BIN 
                 fileglob = f"{model_dir}/*model*bin"
@@ -1694,7 +1700,14 @@ class WWLayerIterator(ModelIterator):
                     is_supported = self.layer_supported(curr_layer)
                 if not is_skipped and is_supported:
                     logger.debug(f"creating lazy layer {curr_layer.layer_id}")
-                    ww_layer = WWLayer(curr_layer, layer_id=curr_layer.layer_id, params=self.params)
+                    metadata_only = (isinstance(curr_layer, SafeTensorProjection)
+                                     and self.params.get("describe_moe_metadata", False))
+                    ww_layer = WWLayer(curr_layer, layer_id=curr_layer.layer_id, params=self.params,
+                                       make_weights=not metadata_only)
+                    if metadata_only:
+                        ww_layer.M, ww_layer.N = curr_layer.M, curr_layer.N
+                        ww_layer.num_components = curr_layer.M
+                        ww_layer.has_weights = True
                     ww_layer.skipped = False
                 else:
                     logger.debug(f"skipping lazy layer {curr_layer.layer_id}")
@@ -2876,8 +2889,8 @@ class WeightWatcher:
             logger.debug("Running {} SVD:  W.shape={}  n_comp = {}".format(params[SVD_METHOD], W.shape, n_comp))
             
             # if peft, need to use Truncated SVD
-            if (params[PEFT] and n_comp < M) or (n_comp < M):
-                sv = svd_values(W, k=n_comp)
+            if n_comp < M:
+                sv = svd_values(W, k=n_comp, method=params[SVD_METHOD])
                 sv = sv.flatten()
                 sv = np.sort(sv)
             else:
@@ -3868,6 +3881,10 @@ class WeightWatcher:
         rng : None, int, or numpy.random.RandomState
             Optional random source used for reversible trap permutations.
             Passing the same seed/object makes trap detection reproducible across runs.
+        trap_burden_mode : {"fast", "full"}
+            The default fast mode reuses the permuted basis. Full mode restores
+            the original matrix and compares its singular vectors with those
+            of each unpermuted trap.
         """
 
         if model is not None and randomized_model is not None:
@@ -3990,7 +4007,6 @@ class WeightWatcher:
 
         original_basis_cache = None
         if params.get("compute_original_basis", True):
-            self.apply_esd(ww_layer, params)
             original_basis_cache = self.compute_original_basis_for_traps(ww_layer, params=params)
 
         if params.get("already_randomized", False):
@@ -4228,6 +4244,11 @@ class WeightWatcher:
 
         trace_event("original_basis_metrics", phase="analyze_traps", layer_id=int(ww_layer.layer_id))
         W_true = ww_layer.Wmats[0].astype(float)
+        if params.get("already_randomized"):
+            p_ids = params.get("permuted_ids")
+            if p_ids is None:
+                raise ValueError(f"Missing permute_ids for already-randomized layer_id={ww_layer.layer_id}.")
+            W_true = unpermute_matrix(W_true, p_ids)
         U0, S0, V0h = svd_full(W_true, method=params[SVD_METHOD])
         return {
             "W_true": W_true,
@@ -4239,13 +4260,11 @@ class WeightWatcher:
 
     def analyze_single_trap(self, ww_layer, trap_mode_index, original_basis_cache=None, params=None, trap_index=1, bulk_stats=None, precomputed_svd=None):
         if params is None: params = DEFAULT_PARAMS.copy()
-        if original_basis_cache is None:
+        if original_basis_cache is None and params.get("compute_original_basis", True):
             original_basis_cache = self.compute_original_basis_for_traps(ww_layer, params=params)
         if bulk_stats is None:
             bulk_stats = {}
 
-        trace_event("analyze_traps_layer_start", phase="analyze_traps", layer_id=int(ww_layer.layer_id), layer_name=ww_layer.name, trap_burden_mode=params.get("trap_burden_mode"), bulk_mode_sample=params.get("bulk_mode_sample"), cached=bool(params.get("already_randomized", False)))
-        trace_event("full_bulk_metrics", phase="analyze_traps", layer_id=int(ww_layer.layer_id), mode="full")
         W_perm = ww_layer.Wmats[0].astype(float)
         p_ids = ww_layer.permute_ids[0]
 
@@ -4396,19 +4415,14 @@ class WeightWatcher:
                 top_5_lift_excess_pos = float(max(top_5_lift - 1.0, 0.0))
                 log1p_top_5_lift = float(np.log1p(top_5_lift))
 
-            W_orig = original_basis_cache["W_true"]
-            X = W_orig.T @ W_orig
-            evals_x, evecs_x = np.linalg.eigh(X)
-            order = np.argsort(evals_x)[::-1]
-            lam = evals_x[order]
-            phi = evecs_x[:, order]
-            v_norm = np.linalg.norm(v_trap)
-            if v_norm > 0:
-                v_unit = v_trap / v_norm
-                p = np.abs(phi.T @ v_unit) ** 2
-                p_sum = float(np.sum(p))
-                if p_sum > 0:
-                    p = p / p_sum
+            # Reuse the same right singular basis for all overlap statistics.
+            # For wide layers its extra null modes have zero eigenvalues.
+            svals = S_perm if original_basis_cache is None else original_basis_cache["S0"]
+            lam = np.zeros_like(right_overlaps)
+            lam[:len(svals)] = svals ** 2
+            p_sum = float(np.sum(right_overlaps))
+            if p_sum > 0:
+                p = right_overlaps / p_sum
                 ov_lam_weighted_mean = float(np.sum(p * lam))
                 ov_lam_weighted_var = float(np.sum(p * (lam - ov_lam_weighted_mean) ** 2))
                 ranks = np.arange(1, len(lam) + 1, dtype=float)
@@ -4728,7 +4742,11 @@ class WeightWatcher:
         metrics = ["log_norm","alpha","alpha_weighted","log_alpha_norm", "log_spectral_norm","stable_rank","mp_softrank"]
         for metric in metrics:
             if metric in columns:
-                summary[metric]=details[metric].mean()
+                values = details[metric]
+                if ("sharp_mp_error" in columns and "status" in columns
+                        and metric in ("alpha", "alpha_weighted", "log_alpha_norm")):
+                    values = values[details["status"] != FAILED]
+                summary[metric] = values.mean()
                 
         return summary
 
@@ -4802,6 +4820,7 @@ class WeightWatcher:
         params = DEFAULT_PARAMS.copy()
         if include_moe_experts:
             params["include_moe_experts"] = True
+            params["describe_moe_metadata"] = not (intra or stacked or peft or self.base_model is not None)
 
         params[MIN_EVALS] = min_evals 
         params[MAX_EVALS] = max_evals
@@ -5724,22 +5743,27 @@ class WeightWatcher:
         
         # TODO:  check normalization on all
         norm = np.sum(evals)
-        log_norm = np.log10(norm)
-
-        spectral_norm = np.max(evals)     
-        log_spectral_norm = np.log10(spectral_norm)
+        spectral_norm = np.max(evals)
+        N = ww_layer.N
+        hard_rank = matrix_rank(np.sqrt(evals), N)
+        if spectral_norm == 0:
+            # A zero matrix has no log scale or normalized spectrum.
+            log_norm = log_spectral_norm = stable_rank = entropy = np.nan
+        else:
+            log_norm = np.log10(norm)
+            log_spectral_norm = np.log10(spectral_norm)
+            stable_rank = norm / spectral_norm
+            entropy = matrix_entropy(np.sqrt(evals), N)
         
         # TODO: check formula
         alpha = ww_layer.alpha
-        alpha_weighted = alpha*log_spectral_norm
-        log_alpha_norm = np.log10(np.sum( [ ev**alpha for ev in evals]))
+        if spectral_norm == 0 or (params.get(PL_PACKAGE) == SHARP_MP_POWERLAW_PACKAGE and ww_layer.status == FAILED):
+            # The legacy -1 sentinel is not a fitted exponent.
+            alpha_weighted = log_alpha_norm = np.nan
+        else:
+            alpha_weighted = alpha * log_spectral_norm
+            log_alpha_norm = np.log10(np.sum([ev**alpha for ev in evals]))
         
-        stable_rank = norm / spectral_norm
-
-        N = ww_layer.N
-        hard_rank = matrix_rank(np.sqrt(evals), N)
-        entropy = matrix_entropy(np.sqrt(evals), N)
-                    
         ww_layer.add_column(METRICS.NORM, norm)
         ww_layer.add_column(METRICS.LOG_NORM, log_norm)
         ww_layer.add_column(METRICS.SPECTRAL_NORM, spectral_norm)
@@ -6357,8 +6381,14 @@ class WeightWatcher:
         if mode_type not in ("trap", "bulk"):
             raise ValueError("mode_type must be 'trap' or 'bulk'")
         if mode_type == "trap":
-            first_ids = list(mode_ids_by_layer.values())[0] if mode_ids_by_layer else []
-            return self.remove_traps(randomized_model=randomized_model, trap_indices=first_ids, trap_state=trap_state, mode_type="trap", **kwargs)
+            selections = [(int(layer_id), trap_id)
+                          for layer_id, trap_ids in (mode_ids_by_layer or {}).items()
+                          for trap_id in trap_ids]
+            if not selections:
+                raise ValueError("trap_indices must be non-empty when provided")
+            traps = pd.DataFrame(selections, columns=["layer_id", "trap_index"])
+            return self.remove_traps(randomized_model=randomized_model, traps=traps,
+                                     trap_state=trap_state, mode_type="trap", **kwargs)
         return self.remove_traps(randomized_model=randomized_model, trap_state=trap_state, bulk_ids_by_layer=mode_ids_by_layer, mode_type="bulk", **kwargs)
 
 

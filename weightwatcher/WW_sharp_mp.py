@@ -264,9 +264,17 @@ def sharp_mp_erg(eigenvalues, alpha, onset, posterior_k, *, omit_top=0):
     result = dict(detX_num=np.nan, num_ERG_spikes=np.nan, ERG_gap=np.nan,
                   detX_val=np.nan, detX_val_unrescaled=np.nan,
                   sharp_mp_erg_log_scale=np.nan, sharp_mp_erg_retained=np.nan)
+    # DataFrame rows can promote integer counts to floats. Reject fractional
+    # ranks and booleans before computing the signed gap.
+    for count in (posterior_k, omit_top):
+        if (isinstance(count, (bool, np.bool_)) or
+                not isinstance(count, (int, np.integer, float, np.floating)) or
+                not np.isfinite(count) or int(count) != count):
+            return result
+    posterior_k, omit_top = int(posterior_k), int(omit_top)
     # Failed fits use negative sentinels. Never substitute a Frobenius result.
     if (not np.isfinite(alpha) or alpha <= 1 or not np.isfinite(onset)
-            or onset <= 0 or not np.isfinite(posterior_k) or posterior_k <= 0):
+            or onset <= 0 or posterior_k <= 0):
         return result
     x = np.asarray(eigenvalues, dtype=np.float64)
     if x.ndim != 1 or not x.size or not np.all(np.isfinite(x)) or np.any(x < 0):

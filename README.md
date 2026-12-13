@@ -136,7 +136,9 @@ details = watcher.analyze(
 )
 ```
 
-The `layers` filter selects which expert slices to load for analysis.
+`describe()` reads expert shapes from checkpoint metadata. The `layers` filter
+selects which expert slices to load for analysis. Enabling experts preserves
+ordinary layer IDs across shards, including checkpoints without an index.
 
 ## PEFT / LORA models  (experimental)
 To analyze an PEFT / LORA fine-tuned model, specify the peft option.
@@ -238,7 +240,7 @@ There re also related metrics, including the new
 
 - `N, M` :  Matrix or Tensor Slice Dimensions
 - `num_spikes` :  number of spikes outside the bulk region of the ESD, when fit to an MP distribution
-- `num_rand_spikes` :  number of Correlation Traps
+- `num_traps` (also reported as `rand_num_spikes`) counts correlation traps.
 - `max_rand_eval` : scale of the random noise in the layer
 
 
@@ -296,8 +298,11 @@ This is good way to visualize the correlations in the true ESD, and detect signa
 
 	
 ```python
-details = watcher.analyze(randomize=True, plot=True)
+details = watcher.analyze(traps=True, plot=True)
 ```
+
+`traps=True` is an alias for `randomize=True`. Both options default to `False`.
+Setting both to `True` runs the same randomized analysis once.
 
 Trap analysis example:
 
@@ -310,7 +315,10 @@ For a complete walkthrough (including `remove_traps`), see: [Correlation Trap Wo
 
 #### Trap variance burden
 
-`analyze_traps` now exposes both the PR359 paper burden and the newer burden metrics.
+Use `trap_burden_mode="full"` to compare unpermuted trap vectors with the
+original weight matrix’s singular vectors. The default `"fast"` mode reuses
+the permuted basis and samples bulk modes. Its overlap values describe the
+permuted basis only.
 
 PR359 paper burden:
 `trap_variance_burden_old = trap_delta^2 * trap_q * trap_top_sector_overlap^2`
@@ -343,7 +351,7 @@ A **Correlation Trap** is characterized by Fig (b); here the actual (green) and 
 	
 When layers look like Figure (b) above, then they have not been trained properly because they look almost random, with only a little bit of information present. And the information the layer learned may even be spurious.
 	
-Moreover, the metric `num_rand_spikes` (in the `details` dataframe) contains the number of spikes (or traps) that appear in the layer.
+The `num_traps` column in `details` counts the spikes in each randomized layer.
 
 The `SVDSharpness` transform can be used to remove Correlation Traps during training (after each epoch) or after training using 
 	

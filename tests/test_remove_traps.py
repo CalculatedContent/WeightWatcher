@@ -80,7 +80,8 @@ def make_test_params():
 
 
 def make_ww_layer(W):
-    return WWLayer(FakeDenseFrameworkLayer(W), params=make_test_params())
+    layer = FakeDenseFrameworkLayer(W)
+    return WWLayer(layer, layer_id=layer.layer_id, params=make_test_params())
 
 
 def _single_trap_setup(seed=1234, n=96, noise_std=0.04, s1=10.0):
@@ -292,6 +293,8 @@ def test_remove_traps_accepts_traps_dataframe_and_returns_verify_df(monkeypatch)
     )
     assert isinstance(out_model, dict)
     assert isinstance(verify_df, pd.DataFrame)
+    assert verify_df.layer_id.tolist() == [ww_layer.layer_id]
+    assert verify_df.requested_trap_indices.tolist() == [[1]]
     assert "verify_passed" in verify_df.columns
     assert "identity_verified" in verify_df.columns
 

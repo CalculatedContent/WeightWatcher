@@ -122,7 +122,9 @@ def test_unsupported_fit_arguments_do_not_start_an_optimizer(options):
     fit.assert_not_called()
 
 
-def test_erg_uses_one_fit_and_leaves_model_and_legacy_results_intact():
+@pytest.mark.parametrize("flags", [dict(randomize=True), dict(traps=True, vectors=True)],
+                         ids=["randomize", "traps-with-paired-vectors"])
+def test_erg_uses_one_fit_and_leaves_model_and_legacy_results_intact(flags):
     # A dense matrix avoids a degenerate randomized control.
     rng = np.random.default_rng(403)
     w = rng.standard_normal((64, 128))
@@ -134,12 +136,17 @@ def test_erg_uses_one_fit_and_leaves_model_and_legacy_results_intact():
     watcher = WeightWatcher(model=model)
     opts = dict(plot=False, min_evals=12, svd_method="accurate", ERG=True)
     original = watcher.analyze(**opts)
-    with patch.object(sharp, "fit_sharp_mp", wraps=sharp.fit_sharp_mp) as fit:
+    with patch.object(sharp, "fit_sharp_mp", wraps=sharp.fit_sharp_mp) as fit, \
+            patch.object(np.random, "shuffle", np.random.RandomState(403).shuffle):
         row = watcher.analyze(pl_package="sharp_mp", detX=True, mp_fit=True,
-                              randomize=True, **opts).iloc[0]
+                              **flags, **opts).iloc[0]
         fit.assert_called_once()
     assert row.status == "success"
+    assert row.num_traps == row.rand_num_spikes
     x = np.linalg.svd(before.numpy().astype(float), compute_uv=False)**2
+    if flags.get("vectors"):
+        assert row.num_vector_modes == len(x)
+        assert row.num_tail_vector_modes == np.count_nonzero(x >= row.xmin)
     scale = row.xmin * math.exp(1 / (row.alpha - 1))
     prefix = np.cumsum(np.log(x/scale))
     rank = np.flatnonzero((prefix[:-1] >= 0) & (prefix[1:] < 0))[0] + 2

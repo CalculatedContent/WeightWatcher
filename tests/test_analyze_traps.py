@@ -63,11 +63,19 @@ class TestAnalyzeTraps(unittest.TestCase):
             with patch.object(np.random, "shuffle", np.random.RandomState(403).shuffle):
                 return self.watcher.analyze(min_evals=12, plot=False, **options)
 
-        self.assertNotIn("num_traps", analyze())
+        weights = [p.detach().clone() for p in self.model.parameters()]
+        baseline = analyze()
+        self.assertNotIn("num_traps", baseline)
         expected = analyze(randomize=True)
-        self.assertIn("num_traps", expected)
-        pd.testing.assert_frame_equal(analyze(traps=True), expected)
-        pd.testing.assert_frame_equal(analyze(randomize=True, traps=True), expected)
+        self.assertFalse(expected.empty)
+        self.assertTrue((expected.num_traps == expected.rand_num_spikes).all())
+        for options in (dict(traps=True), dict(randomize=True, traps=True),
+                        dict(randomize=True, traps=False)):
+            with self.subTest(**options):
+                pd.testing.assert_frame_equal(analyze(**options), expected, check_exact=True)
+        pd.testing.assert_frame_equal(analyze(traps=False), baseline, check_exact=True)
+        for before, after in zip(weights, self.model.parameters()):
+            self.assertTrue(torch.equal(before, after))
 
     def test_analyze_traps_method_exists(self):
         self.assertTrue(hasattr(self.watcher, "analyze_traps"))

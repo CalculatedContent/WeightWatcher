@@ -4,8 +4,8 @@ The numerical objective, initializations, MP quadrature, bounds and optimizer
 are ported from rg_optimizers experiments/power_law_fit/grid.py, commit
 214f973dbe8a2e0b9d0c2cd7512dfccce3ef3d67. No alpha=2 penalty or ERG
 constraint is used. Only the sharp/effective/free/survival_slope configuration
-is exposed. The fit consumes a complete eigenvalue spectrum on the host; it
-does not depend on which hardware produced that spectrum.
+is exposed. The CPU reference consumes a complete spectrum on the host;
+optional JAX residual and Jacobian kernels accelerate the same objective.
 """
 import operator
 
@@ -13,6 +13,8 @@ import numpy as np
 from scipy.integrate import cumulative_trapezoid
 from scipy.optimize import least_squares
 from scipy.special import betainc, expit, ndtr
+
+from .WW_fit_backends import DeviceResidual, resolve_backend, sharp_residual_jax
 
 THETA = np.linspace(0, np.pi, 1025)
 CT, ST = np.cos(THETA), np.sin(THETA)
@@ -67,7 +69,7 @@ def aspect(policy,original_m,n,positive_m,pi,qfit):
     if policy=="two_sided": return r/max(n-original_m+r,r)
     return qfit
 
-def _fit(lam,shape,config,trim=False):
+def _fit(lam,shape,config,trim=False,device=None):
     family,geo,scale,obj=config
     m,n=sorted(shape)
     order=np.argsort(lam)[::-1]
@@ -145,6 +147,13 @@ def _fit(lam,shape,config,trim=False):
         residual=np.concatenate(base)
         return residual,(mu,q,a,t,pi,extra,mc,md,tc,td,c,logS)
     def residual(p):return evaluate(p)[0]
+    solver_options = {}
+    solver_residual = residual
+    if device is not None:
+        if config != _CONFIG or trim:
+            raise ValueError('Device objective is available only for the frozen Sharp MP fit')
+        solver_residual = DeviceResidual(sharp_residual_jax, device, (x,), low, high)
+        solver_options['jac'] = solver_residual.jac
     if not low: # completely anchored MP at geometric aspect ratio
         class Fixed:pass
         best=Fixed();best.x=np.array([]);best.success=True
@@ -159,7 +168,7 @@ def _fit(lam,shape,config,trim=False):
             ps.append(np.clip(p1,np.array(low)+1e-9,np.array(high)-1e-9))
         best=None
         for p0 in ps:
-            r=least_squares(residual,p0,bounds=(low,high),loss="soft_l1",f_scale=.5,max_nfev=65,ftol=2e-5)
+            r=least_squares(solver_residual,p0,bounds=(low,high),loss="soft_l1",f_scale=.5,max_nfev=65,ftol=2e-5, **solver_options)
             if best is None or r.cost<best.cost:best=r
     r,parts=evaluate(best.x)
     mu,q,a,t,pi,extra,mc,md,tc,td,c,logS=parts
@@ -209,7 +218,7 @@ def selected_tail_ks(values, alpha):
                      np.max(c - np.arange(n) / n)))
 
 
-def fit_sharp_mp(eigenvalues, matrix_shape, *, omit_top=0):
+def fit_sharp_mp(eigenvalues, matrix_shape, *, omit_top=0, backend='cpu'):
     """Fit the joint MP / Pareto slope objective to one complete ESD.
 
     Parameters are in eigenvalue (squared singular value) units. The fitted
@@ -240,10 +249,13 @@ def fit_sharp_mp(eigenvalues, matrix_shape, *, omit_top=0):
         raise ValueError("omit_top must be smaller than the spectrum")
     x = np.sort(x)[::-1]
     y = x[omit_top:]
-    result = _fit(y, (m - omit_top, n), _CONFIG)
+    device = resolve_backend(backend)
+    result = _fit(y, (m - omit_top, n), _CONFIG, device=device)
     if result is None:
         raise ValueError("Sharp MP requires at least 12 positive modes after trimming")
     ids = np.asarray(result["posterior_indices"], dtype=int)
+    result["fit_backend"] = device.name if device else "cpu"
+    result["fit_precision"] = np.dtype(device.dtype).name if device else "float64"
     result["tail_ks"] = selected_tail_ks(y[ids], result["alpha"])
     result["posterior_indices"] = (ids + omit_top).tolist()
     result["count_above_onset"] = int(np.count_nonzero(y >= result["tail_onset"]))
@@ -306,3 +318,25 @@ def mixture_density(x, result):
     _, tail = tail_values(x, "sharp", result["alpha"], result["tail_onset"], 1.)
     pi = result["tail_weight"]
     return (1. - pi) * bulk, pi * tail
+
+
+def frobenius_erg(eigenvalues, retained):
+    """Legacy Frobenius normalization, evaluated in log space.
+
+    Preserve the legacy full-rank convention when no negative prefix is
+    encountered. Unlike the new Pareto condition, this includes zero modes
+    in the arithmetic mean. Retained includes explicitly omitted top modes.
+    """
+    out = dict(num_ERG_spikes_old=np.nan, ERG_gap_old=np.nan)
+    x = np.asarray(eigenvalues, dtype=np.float64)
+    if (x.ndim != 1 or len(x) < 2 or not np.isfinite(x).all() or np.any(x < 0)
+            or x.max() <= 0 or x.min() == x.max()
+            or not np.isfinite(retained) or int(retained) != retained
+            or not 0 < retained <= len(x)):
+        return out
+    desc = np.sort(x)[::-1] / x.max()
+    with np.errstate(divide="ignore"):
+        trace = np.cumsum(np.log(desc) - np.log(desc.mean()))
+    hits = np.flatnonzero(trace[:-1] < 0)
+    rank = int(hits[0]) + 1 if hits.size else len(desc)
+    return dict(num_ERG_spikes_old=rank, ERG_gap_old=rank - int(retained))

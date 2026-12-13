@@ -23,7 +23,7 @@ It can be used to:
 - layer warning labels: over-trained; under-trained
 
 
-**WeightWatcher 0.9.0** · [New analysis options](#analysis-options-in-090) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md)
+**WeightWatcher 0.9.1 (source)** · [Analysis options](#analysis-options-in-091) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [PR #406](https://github.com/CalculatedContent/WeightWatcher/pull/406)
 
 ## Quick Links
 
@@ -58,8 +58,18 @@ Install the latest published package from PyPI.
 python -m pip install weightwatcher
 ```
 
-To use the version in this repository, run `python -m pip install .` from
-the project root. Check the version in the same Python environment.
+To install **0.9.1 from source** (which may be newer than the PyPI release):
+
+```sh
+git clone https://github.com/CalculatedContent/WeightWatcher.git
+cd WeightWatcher
+python -m pip install .
+python -c "import weightwatcher as ww; print(ww.__version__)"  # 0.9.1
+```
+
+If you already have a checkout, update it to the latest `master` before installing.
+Optional JAX is required for `pl_backend="jax_cpu"`, `"gpu"`, or `"tpu"`;
+install an appropriate JAX runtime separately for the selected device.
 
 ```sh
 python -c "import weightwatcher as ww; print(ww.__version__)"
@@ -91,7 +101,7 @@ summary = watcher.get_summary(details)
       'stable_rank': 20.90}
 ```
 
-## Analysis options in 0.9.0
+## Analysis options in 0.9.1
 
 The default estimator is still `pl_package="ww"`, the WeightWatcher
 maximum likelihood fit. You can enable each diagnostic independently.
@@ -99,7 +109,8 @@ maximum likelihood fit. You can enable each diagnostic independently.
 | Goal | Option or method | Results |
 | --- | --- | --- |
 | [Count correlation traps](#correlation-traps) | `analyze(traps=True)` | `num_traps`, `rand_distance`, `max_rand_eval` |
-| [Fit the bulk and tail jointly](#sharp-mp) | `analyze(pl_package="sharp_mp")` | `alpha`, `xmin`, `num_pl_spikes` and fit diagnostics |
+| [Fit an effective MP bulk + Pareto tail](#sharp-mp) | `analyze(pl_package="sharp_mp")` | Empirical tail `alpha`, `xmin`, fit diagnostics |
+| [Fit a correlated covariance population](#silverstein-experimental) | `analyze(pl_package="silverstein")` | *Population* `alpha`, `silverstein_population_onset`, full-spectrum KS |
 | [Measure the ERG gap](#erg-gap) | `analyze(ERG=True)` or `analyze(detX=True)` | `num_ERG_spikes` and signed `ERG_gap` |
 | [Compare left and right singular vectors](#paired-singular-vectors-and-entropy) | `analyze(vectors=True)` or `analyze_vectors()` | Layer summaries or one row per mode |
 | [Inspect an individual expert](#mixture-of-experts-checkpoints) | `include_moe_experts=True` in `describe()` and `analyze()` | Named, read-only expert projections |
@@ -163,7 +174,8 @@ singular values, use
 
 Enable `ERG=True` or `detX=True` to compute the trace-log crossing.
 Sharp MP uses $g=x_{\min}\exp(1/(\alpha-1))$, which equals $e\,x_{\min}$
-at $\alpha=2$. The other estimators keep their Frobenius normalization.
+at $\alpha=2$. The default MLE estimators keep their Frobenius normalization.
+For Sharp MP and Silverstein, both the old and new rank gaps are reported.
 
 Sharp MP scans the full spectrum in descending order, retaining eigenvalues
 above $10^{-12}\lambda_{\max}$. At each rank it computes
@@ -183,6 +195,95 @@ a crossing at rank 23 gives a gap of +2. A failed fit or missing crossing
 gives NaN for the rank, gap and cutoffs. `sharp_mp_erg_log_scale` records
 $\log g$. `detX_val` is the crossing eigenvalue in its original units and
 `detX_val_unrescaled` is that eigenvalue divided by $g$.
+
+### Silverstein (experimental)
+
+**New in 0.9.1.** The Silverstein estimator is an opt-in *correlated-population*
+alternative to the Sharp MP bulk + empirical Pareto tail fit. It uses the
+generalized Marchenko–Pastur/Silverstein Stieltjes equation, not a tail-only
+power-law regression. The default `pl_package="ww"` still uses the original
+WeightWatcher estimator.
+
+Use the opt-in population-covariance estimator:
+
+~~~python
+details = watcher.analyze(pl_package="silverstein", pl_backend="cpu",
+                          ERG=True, plot=False)
+print(details[["alpha", "silverstein_population_onset", "num_pl_spikes",
+               "ERG_gap_old", "ERG_gap_new", "pl_backend_used"]])
+~~~
+
+For the two opt-in joint fitters, `pl_backend` selects `"cpu"` (the
+default), `"jax_cpu"`, `"gpu"`, `"tpu"`, or `"auto"`. The optional JAX
+residual/Jacobian kernels execute on the requested device; SciPy optimization
+and final diagnostics remain on the host. Requests for unavailable explicit
+hardware fail rather than silently running on CPU. Native GPU/TPU accuracy
+and speedups still require hardware-specific validation.
+
+The Silverstein equation maps a population covariance distribution (a point
+mass plus a 40-midpoint-quantile Pareto component) to the empirical sample
+covariance spectrum. The fit uses the full CDF and local probability masses,
+without an alpha=2 or ERG target. Alpha is a **population exponent**, not an
+independent estimate of the empirical spectral-tail exponent. The finite
+population grid approximates the unbounded model, not a fitted truncated
+Pareto. The solver is adapted from the original research prototype, with
+more iterations and narrow-band refinement for small aspect ratios.
+
+- `silverstein_population_onset` and `silverstein_population_scale` are in
+  eigenvalue units; `silverstein_population_fraction` is the fitted population mass.
+- `num_pl_spikes` / `silverstein_population_k` is the rounded population
+  fraction times the fitted dimension. It is a candidate ECS rank, not a
+  validated empirical eigenvector membership rule.
+- `xmin` / `silverstein_empirical_cutoff` is the eigenvalue at that candidate
+  top-k rank, not the population onset.
+- `D` / `silverstein_cdf_ks` is the full-ESD KS distance, not the conditional
+  tail KS used by Sharp MP; `sigma` is NaN and no calibrated p-value is claimed.
+- Failed fits and fewer than two candidate modes return failed status;
+  no MLE substitution or forced exponent. A complete, positive, numerically
+  resolved matrix spectrum with at least 20 modes is required.
+
+With ERG enabled, both joint estimators report:
+
+- `ERG_gap_old` / `num_ERG_spikes_old`: legacy Frobenius normalization.
+- `ERG_gap_new` / `num_ERG_spikes_new`: the first-negative trace-log
+  crossing with fitted onset times exp(1/(alpha-1)), minus the retained
+  count (including explicitly omitted leading modes).
+- `ERG_gap` remains an alias for the new formula on these estimators.
+
+For Silverstein the new formula uses the fitted **population** onset.
+This is a provisional diagnostic, not a derived Silverstein-specific ERG law.
+`ERG_gap_new_empirical_cutoff` also reports sensitivity to using the empirical
+rank cutoff instead. Missing new-formula crossings return NaN.
+
+### CPU, GPU and TPU spectral fitting
+
+Both `sharp_mp` and `silverstein` accept
+`pl_backend="cpu"` (default), `"gpu"`, `"tpu"`, `"auto"`, and
+`"jax_cpu"` (JAX CPU parity/testing). The existing NumPy/SciPy slope
+reference is unchanged. GPU/TPU require a compatible optional JAX runtime
+installed for the appropriate platform. JAX compiles the residual and
+batches numerical Jacobian evaluations on the chosen device. The bounded
+SciPy trust-region solver, final diagnostics and reporting remain on the
+host. Compilation and transfer overhead can dominate small spectra.
+
+`pl_backend_used` and `pl_fit_precision` report the actual fit device
+and precision. Explicit GPU or TPU requests raise if unavailable. Auto
+tries GPU, then TPU, then the NumPy CPU reference. JAX CPU/GPU use float64
+if enabled in JAX, otherwise float32; TPU uses float32. This setting is
+independent of `svd_method`, which controls the spectral decomposition.
+
+~~~python
+watcher.analyze(pl_package="sharp_mp", pl_backend="gpu", svd_method="fast",
+                ERG=True, plot=False)
+watcher.analyze(pl_package="silverstein", pl_backend="tpu", svd_method="fast",
+                ERG=True, plot=False)
+~~~
+
+Actual device parity and performance must be tested on native hardware.
+The CPU CI also exercises compiled JAX kernels on CPU in both precisions.
+To require native hardware instead of skipping unavailable-device tests, run
+`WW_REQUIRE_PL_BACKEND=gpu pytest -q tests/test_joint_fit_backends.py`
+(or `tpu`). There is no silent CPU fallback for those tests.
 
 ### Paired singular vectors and entropy
 

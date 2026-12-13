@@ -424,6 +424,19 @@ trap_df = watcher.analyze_traps(
 )
 ```
 
+Use [`analyze_trap_robustness()`](./docs_trap_features.md#check-which-traps-recur)
+to check which traps recur in the original weight coordinates. Each selected
+layer gets two independent entry shuffles by default. All traps in a shuffle
+share the same permutation.
+
+```python
+robustness, matches = watcher.analyze_trap_robustness(
+    layers=[1, 2], seed=42, overlap_threshold=0.9, return_matches=True,
+)
+print(robustness[["layer_id", "n_traps_1", "n_traps_2", "n_matched",
+                  "mean_matched_overlap", "reproducibility"]])
+```
+
 <details>
 <summary>Trap burden metrics and example spectra</summary>
 

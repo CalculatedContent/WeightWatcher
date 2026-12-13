@@ -2,7 +2,7 @@ name: Joint spectral fitting backend parity
 
 on:
   push:
-    branches: [feature/silverstein-accelerated-erg]
+    branches: [master, feature/silverstein-accelerated-erg]
   workflow_dispatch:
     inputs:
       hardware:

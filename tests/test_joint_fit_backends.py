@@ -211,6 +211,22 @@ def test_native_silverstein_parity(name, alpha):
     assert abs(r["cdf_rmse"] - ref["cdf_rmse"]) < .01
 
 
+
+@pytest.mark.parametrize("name", ["jax_cpu", "gpu", "tpu"])
+def test_device_residual_is_writable_for_scipy_robust_loss(name):
+    """SciPy's soft_l1 robust solver modifies the residual vector in place."""
+    device = _device_or_skip(name)
+
+    def polynomial(p, a):
+        import jax.numpy as jnp
+        return jnp.stack((a * p[0]**2, p[0] + p[1]**2))
+
+    residual = DeviceResidual(polynomial, device, (3.,), [0., 0.], [1., 2.])
+    r = residual(np.array([.2, .5]))
+    assert r.flags.writeable
+    assert residual.jac(np.array([.2, .5])).flags.writeable
+
+
 @pytest.mark.parametrize("name", ["jax_cpu", "gpu", "tpu"])
 def test_native_forward_and_device_jacobian(name):
     device = _device_or_skip(name)

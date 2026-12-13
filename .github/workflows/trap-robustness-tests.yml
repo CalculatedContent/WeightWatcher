@@ -3,6 +3,11 @@ name: Trap robustness CPU validation
 on:
   push:
     branches: [feature/trap-robustness]
+    # CI-only changes can be validated with workflow_dispatch; avoid replacing
+    # the queued focused run when enabling the full CPU regression workflow.
+    paths-ignore:
+      - '.github/workflows/cpu-tests.yml'
+      - '.github/workflows/trap-robustness-tests.yml'
   workflow_dispatch:
 
 permissions:

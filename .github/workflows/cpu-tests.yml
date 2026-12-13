@@ -2,7 +2,7 @@ name: WeightWatcher CPU tests
 
 on:
   push:
-    branches: [feature/tpu-spectral-solvers]
+    branches: [feature/tpu-spectral-solvers, feature/trap-robustness]
   workflow_dispatch:
 
 permissions:

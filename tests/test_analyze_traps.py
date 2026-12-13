@@ -55,6 +55,20 @@ class TestAnalyzeTraps(unittest.TestCase):
         )
         return out
 
+    def test_analyze_traps_alias_matches_randomize(self):
+        from unittest.mock import patch
+
+        def analyze(**options):
+            # Replay the same shuffles without changing NumPy's global RNG state.
+            with patch.object(np.random, "shuffle", np.random.RandomState(403).shuffle):
+                return self.watcher.analyze(min_evals=12, plot=False, **options)
+
+        self.assertNotIn("num_traps", analyze())
+        expected = analyze(randomize=True)
+        self.assertIn("num_traps", expected)
+        pd.testing.assert_frame_equal(analyze(traps=True), expected)
+        pd.testing.assert_frame_equal(analyze(randomize=True, traps=True), expected)
+
     def test_analyze_traps_method_exists(self):
         self.assertTrue(hasattr(self.watcher, "analyze_traps"))
 

@@ -3462,7 +3462,8 @@ class WeightWatcher:
                 peft = DEFAULT_PEFT,
                 inverse = False,
                 include_moe_experts=False,
-                vector_entropy_thresholds=None
+                vector_entropy_thresholds=None,
+                traps=False
                 ):
         """
         Analyze the weight matrices of a model.
@@ -3499,10 +3500,11 @@ class WeightWatcher:
             
         randomize:  bool, default: False
             Randomizes the W matrices, plots the ESD and fits to the MP distribution
-            Attempts to find Correlation Traps by computing the number of spikes for the randomized ESD 
-            
-        
-            
+            Attempts to find Correlation Traps by computing the number of spikes for the randomized ESD
+
+        traps: bool, default: False
+            Alias for randomize. Setting either option to True enables correlation trap detection.
+
         ww2x:  bool, default: False (deprecated)
             Use weightwatcher version 0.2x style iterator, which slices up Conv2D layers in N=rf matrices
             This option is deprecated, please use pool = not ww2x
@@ -3643,7 +3645,7 @@ class WeightWatcher:
         params[MAX_N] = max_N
         
         params[PLOT] = plot
-        params[RANDOMIZE] = randomize
+        params[RANDOMIZE] = randomize or traps
         params[MP_FIT] = mp_fit
         #params[NORMALIZE] = normalize   #removed 0.6.5
         params[GLOROT_FIT] = glorot_fix

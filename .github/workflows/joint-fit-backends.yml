@@ -1,0 +1,81 @@
+name: Joint spectral fitting backend parity
+
+on:
+  push:
+    branches: [feature/silverstein-accelerated-erg]
+  workflow_dispatch:
+    inputs:
+      hardware:
+        description: Device with a preconfigured compatible JAX runtime
+        type: choice
+        options: [cpu, gpu, tpu]
+        default: cpu
+
+permissions:
+  contents: read
+
+env:
+  MPLBACKEND: Agg
+  OMP_NUM_THREADS: "2"
+  OPENBLAS_NUM_THREADS: "2"
+  MKL_NUM_THREADS: "2"
+
+jobs:
+  jax-cpu:
+    if: github.event_name == 'push' || inputs.hardware == 'cpu'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        x64: ["0", "1"]
+    env:
+      JAX_PLATFORMS: cpu
+      JAX_ENABLE_X64: "${{ matrix.x64 }}"
+      WW_REQUIRE_PL_BACKEND: jax_cpu
+      CUDA_VISIBLE_DEVICES: ""
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install CPU and optional JAX test dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0 torchvision==0.21.0
+          python -m pip install "pytest>=8,<10" numpy==1.26.4 scipy==1.13.1 "pandas<3" "matplotlib<3.10" scikit-learn==1.5.2 powerlaw==1.5 "jax==0.4.38" -e .
+      - name: Numerical tests, API examples and slope regressions
+        run: |
+          python -m pytest tests/test_joint_fit_backends.py tests/test_sharp_mp.py tests/test_sharp_mp_erg.py tests/test_sharp_mp_numerics.py tests/test_sharp_mp_regressions.py -v -ra --tb=short --junitxml=joint-results.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: joint-fit-jax-cpu-x64-${{ matrix.x64 }}
+          path: joint-results.xml
+          if-no-files-found: warn
+
+  native-accelerator:
+    if: github.event_name == 'workflow_dispatch' && inputs.hardware != 'cpu'
+    runs-on: [self-hosted, linux, "${{ inputs.hardware }}"]
+    timeout-minutes: 90
+    env:
+      WW_REQUIRE_PL_BACKEND: "${{ inputs.hardware }}"
+      JAX_ENABLE_X64: "0"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Require configured native device
+        run: |
+          python -c 'import os,jax; assert jax.devices(os.environ["WW_REQUIRE_PL_BACKEND"])'
+          python -m pip install -e . pytest
+      - name: Test actual device fit kernels without CPU fallback
+        run: |
+          python -m pytest tests/test_joint_fit_backends.py -v -ra --tb=short --junitxml=native-results.xml
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: joint-fit-native-${{ inputs.hardware }}
+          path: native-results.xml
+          if-no-files-found: warn

@@ -104,10 +104,13 @@ def sharp_residual_jax(p, x):
                          jnp.cumsum((d[:-1] + d[1:]) * jnp.diff(theta) / 2)))
     F = F / F[-1]
     mc = jnp.interp(jnp.sqrt(x / mu), jnp.sqrt(z), F, left=0., right=1.)
-    tc = -jnp.expm1(-(alpha - 1) * jnp.maximum(jnp.log(x / onset), 0.))
+    log_tail_survival = -(alpha - 1) * jnp.maximum(jnp.log(x / onset), 0.)
+    tc = -jnp.expm1(log_tail_survival)
     c = jnp.clip((1 - pi) * mc + pi * tc, 0., 1.)
     u = (jnp.arange(n, dtype=x.dtype) + .5) / n
-    logS = jnp.log(jnp.maximum(1 - c, 1e-10))
+    # Algebraically equivalent to 1-c; avoid cancellation in float32 tails.
+    survival = (1 - pi) * (1 - mc) + pi * jnp.exp(log_tail_survival)
+    logS = jnp.log(jnp.maximum(survival, 1e-10))
     logsu = jnp.log1p(-u)
     logx = jnp.log(x)
     parts = [4 * (c - u), jnp.zeros(3, dtype=x.dtype)]

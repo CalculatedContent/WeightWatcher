@@ -25,9 +25,15 @@ def _forward(tau, w, c, xp, jax=None):
     tmax = xp.max(tau)
     low = xp.maximum(xp.min(tau) * 1e-7, 1e-12)
     high = tmax * (2 + 2 * xp.sqrt(c))
+    # A logarithmic grid alone under-resolves narrow bands when c is small.
+    # Refine in real-u coordinates around each population atom. Above c=.1
+    # the added knots coincide with the historical grid's existing atoms.
+    offsets = xp.asarray([-1., -.75, -.5, -.25, .25, .5, .75, 1.], dtype=tau.dtype)
+    local = xp.where(c < .1, 1 + xp.sqrt(c) * offsets, xp.ones_like(offsets))
     a = xp.sort(xp.concatenate((
         xp.exp(xp.linspace(xp.log(low), xp.log(high), 110)),
-        (tau[:, None] * xp.asarray([.96, 1., 1.04], dtype=tau.dtype)).reshape(-1))))
+        (tau[:, None] * xp.asarray([.96, 1., 1.04], dtype=tau.dtype)).reshape(-1),
+        (tau[:, None] * local).reshape(-1))))
     d = a[:, None] - tau[None, :]
     # Scale by tau before squaring; the population can span many decades.
     dn = d / tau[None, :]
@@ -180,7 +186,7 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu"):
         residual = DeviceResidual(_residual_jax, device, (x, c), lower, upper,
                                   diff_step=3e-3)
         kwargs["jac"] = residual.jac
-    opt = least_squares(residual, p0, bounds=(lower, upper), max_nfev=40,
+    opt = least_squares(residual, p0, bounds=(lower, upper), max_nfev=120,
                         ftol=5e-4, loss="soft_l1", **kwargs)
     r, cf, z, F, valid = evaluate(opt.x)
     if not valid:

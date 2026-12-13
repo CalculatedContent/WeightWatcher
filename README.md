@@ -163,7 +163,8 @@ singular values, use
 
 Enable `ERG=True` or `detX=True` to compute the trace-log crossing.
 Sharp MP uses $g=x_{\min}\exp(1/(\alpha-1))$, which equals $e\,x_{\min}$
-at $\alpha=2$. The other estimators keep their Frobenius normalization.
+at $\alpha=2$. The default MLE estimators keep their Frobenius normalization.
+For Sharp MP and Silverstein, both the old and new rank gaps are reported.
 
 Sharp MP scans the full spectrum in descending order, retaining eigenvalues
 above $10^{-12}\lambda_{\max}$. At each rank it computes
@@ -183,6 +184,82 @@ a crossing at rank 23 gives a gap of +2. A failed fit or missing crossing
 gives NaN for the rank, gap and cutoffs. `sharp_mp_erg_log_scale` records
 $\log g$. `detX_val` is the crossing eigenvalue in its original units and
 `detX_val_unrescaled` is that eigenvalue divided by $g$.
+
+### Silverstein (experimental)
+
+Use the opt-in population-covariance estimator:
+
+~~~python
+details = watcher.analyze(pl_package="silverstein", pl_backend="cpu",
+                          ERG=True, plot=False)
+print(details[["alpha", "silverstein_population_onset", "num_pl_spikes",
+               "ERG_gap_old", "ERG_gap_new", "pl_backend_used"]])
+~~~
+
+The Silverstein equation maps a population covariance distribution (a point
+mass plus a 40-midpoint-quantile Pareto component) to the empirical sample
+covariance spectrum. The fit uses the full CDF and local probability masses,
+without an alpha=2 or ERG target. Alpha is a **population exponent**, not an
+independent estimate of the empirical spectral-tail exponent. The finite
+population grid approximates the unbounded model, not a fitted truncated
+Pareto. The solver is adapted from the original research prototype, with
+more iterations and narrow-band refinement for small aspect ratios.
+
+- `silverstein_population_onset` and `silverstein_population_scale` are in
+  eigenvalue units; `silverstein_population_fraction` is the fitted population mass.
+- `num_pl_spikes` / `silverstein_population_k` is the rounded population
+  fraction times the fitted dimension. It is a candidate ECS rank, not a
+  validated empirical eigenvector membership rule.
+- `xmin` / `silverstein_empirical_cutoff` is the eigenvalue at that candidate
+  top-k rank, not the population onset.
+- `D` / `silverstein_cdf_ks` is the full-ESD KS distance, not the conditional
+  tail KS used by Sharp MP; `sigma` is NaN and no calibrated p-value is claimed.
+- Failed fits and fewer than two candidate modes return failed status;
+  no MLE substitution or forced exponent. A complete, positive, numerically
+  resolved matrix spectrum with at least 20 modes is required.
+
+With ERG enabled, both joint estimators report:
+
+- `ERG_gap_old` / `num_ERG_spikes_old`: legacy Frobenius normalization.
+- `ERG_gap_new` / `num_ERG_spikes_new`: the first-negative trace-log
+  crossing with fitted onset times exp(1/(alpha-1)), minus the retained
+  count (including explicitly omitted leading modes).
+- `ERG_gap` remains an alias for the new formula on these estimators.
+
+For Silverstein the new formula uses the fitted **population** onset.
+This is a provisional diagnostic, not a derived Silverstein-specific ERG law.
+`ERG_gap_new_empirical_cutoff` also reports sensitivity to using the empirical
+rank cutoff instead. Missing new-formula crossings return NaN.
+
+### CPU, GPU and TPU spectral fitting
+
+Both `sharp_mp` and `silverstein` accept
+`pl_backend="cpu"` (default), `"gpu"`, `"tpu"`, `"auto"`, and
+`"jax_cpu"` (JAX CPU parity/testing). The existing NumPy/SciPy slope
+reference is unchanged. GPU/TPU require a compatible optional JAX runtime
+installed for the appropriate platform. JAX compiles the residual and
+batches numerical Jacobian evaluations on the chosen device. The bounded
+SciPy trust-region solver, final diagnostics and reporting remain on the
+host. Compilation and transfer overhead can dominate small spectra.
+
+`pl_backend_used` and `pl_fit_precision` report the actual fit device
+and precision. Explicit GPU or TPU requests raise if unavailable. Auto
+tries GPU, then TPU, then the NumPy CPU reference. JAX CPU/GPU use float64
+if enabled in JAX, otherwise float32; TPU uses float32. This setting is
+independent of `svd_method`, which controls the spectral decomposition.
+
+~~~python
+watcher.analyze(pl_package="sharp_mp", pl_backend="gpu", svd_method="fast",
+                ERG=True, plot=False)
+watcher.analyze(pl_package="silverstein", pl_backend="tpu", svd_method="fast",
+                ERG=True, plot=False)
+~~~
+
+Actual device parity and performance must be tested on native hardware.
+The CPU CI also exercises compiled JAX kernels on CPU in both precisions.
+To require native hardware instead of skipping unavailable-device tests, run
+`WW_REQUIRE_PL_BACKEND=gpu pytest -q tests/test_joint_fit_backends.py`
+(or `tpu`). There is no silent CPU fallback for those tests.
 
 ### Paired singular vectors and entropy
 

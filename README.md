@@ -23,7 +23,7 @@ It can be used to:
 - layer warning labels: over-trained; under-trained
 
 
-**WeightWatcher 0.9.0** · [New analysis options](#analysis-options-in-090) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md)
+**WeightWatcher 0.9.1 (source)** · [Analysis options](#analysis-options-in-091) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [PR #406](https://github.com/CalculatedContent/WeightWatcher/pull/406)
 
 ## Quick Links
 
@@ -58,8 +58,18 @@ Install the latest published package from PyPI.
 python -m pip install weightwatcher
 ```
 
-To use the version in this repository, run `python -m pip install .` from
-the project root. Check the version in the same Python environment.
+To install **0.9.1 from source** (which may be newer than the PyPI release):
+
+```sh
+git clone https://github.com/CalculatedContent/WeightWatcher.git
+cd WeightWatcher
+python -m pip install .
+python -c "import weightwatcher as ww; print(ww.__version__)"  # 0.9.1
+```
+
+If you already have a checkout, update it to the latest `master` before installing.
+Optional JAX is required for `pl_backend="jax_cpu"`, `"gpu"`, or `"tpu"`;
+install an appropriate JAX runtime separately for the selected device.
 
 ```sh
 python -c "import weightwatcher as ww; print(ww.__version__)"
@@ -91,7 +101,7 @@ summary = watcher.get_summary(details)
       'stable_rank': 20.90}
 ```
 
-## Analysis options in 0.9.0
+## Analysis options in 0.9.1
 
 The default estimator is still `pl_package="ww"`, the WeightWatcher
 maximum likelihood fit. You can enable each diagnostic independently.
@@ -99,7 +109,8 @@ maximum likelihood fit. You can enable each diagnostic independently.
 | Goal | Option or method | Results |
 | --- | --- | --- |
 | [Count correlation traps](#correlation-traps) | `analyze(traps=True)` | `num_traps`, `rand_distance`, `max_rand_eval` |
-| [Fit the bulk and tail jointly](#sharp-mp) | `analyze(pl_package="sharp_mp")` | `alpha`, `xmin`, `num_pl_spikes` and fit diagnostics |
+| [Fit an effective MP bulk + Pareto tail](#sharp-mp) | `analyze(pl_package="sharp_mp")` | Empirical tail `alpha`, `xmin`, fit diagnostics |
+| [Fit a correlated covariance population](#silverstein-experimental) | `analyze(pl_package="silverstein")` | *Population* `alpha`, `silverstein_population_onset`, full-spectrum KS |
 | [Measure the ERG gap](#erg-gap) | `analyze(ERG=True)` or `analyze(detX=True)` | `num_ERG_spikes` and signed `ERG_gap` |
 | [Compare left and right singular vectors](#paired-singular-vectors-and-entropy) | `analyze(vectors=True)` or `analyze_vectors()` | Layer summaries or one row per mode |
 | [Inspect an individual expert](#mixture-of-experts-checkpoints) | `include_moe_experts=True` in `describe()` and `analyze()` | Named, read-only expert projections |
@@ -187,6 +198,12 @@ $\log g$. `detX_val` is the crossing eigenvalue in its original units and
 
 ### Silverstein (experimental)
 
+**New in 0.9.1.** The Silverstein estimator is an opt-in *correlated-population*
+alternative to the Sharp MP bulk + empirical Pareto tail fit. It uses the
+generalized Marchenko–Pastur/Silverstein Stieltjes equation, not a tail-only
+power-law regression. The default `pl_package="ww"` still uses the original
+WeightWatcher estimator.
+
 Use the opt-in population-covariance estimator:
 
 ~~~python
@@ -195,6 +212,13 @@ details = watcher.analyze(pl_package="silverstein", pl_backend="cpu",
 print(details[["alpha", "silverstein_population_onset", "num_pl_spikes",
                "ERG_gap_old", "ERG_gap_new", "pl_backend_used"]])
 ~~~
+
+For the two opt-in joint fitters, `pl_backend` selects `"cpu"` (the
+default), `"jax_cpu"`, `"gpu"`, `"tpu"`, or `"auto"`. The optional JAX
+residual/Jacobian kernels execute on the requested device; SciPy optimization
+and final diagnostics remain on the host. Requests for unavailable explicit
+hardware fail rather than silently running on CPU. Native GPU/TPU accuracy
+and speedups still require hardware-specific validation.
 
 The Silverstein equation maps a population covariance distribution (a point
 mass plus a 40-midpoint-quantile Pareto component) to the empirical sample

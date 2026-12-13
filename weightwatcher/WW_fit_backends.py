@@ -71,7 +71,10 @@ class DeviceResidual:
                                    self.device.device)
 
     def __call__(self, p):
-        return np.asarray(self.single(self._put(p), *self.args), dtype=np.float64)
+        # JAX-backed NumPy views are read-only. SciPy's robust least_squares
+        # modifies residual arrays in place when applying the loss function.
+        return np.array(self.single(self._put(p), *self.args),
+                        dtype=np.float64, copy=True)
 
     def jac(self, p):
         # Larger, representable finite differences on float32 accelerators.

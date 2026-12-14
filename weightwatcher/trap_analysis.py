@@ -200,8 +200,11 @@ def analyze_traps(
     bulk_sampling_seed=None,
     bulk_sampling_strategy="all",
     allow_bulk_without_mp_edges=False,
+    center_traps=True,
 ):
     """Externalized implementation for WeightWatcher.analyze_traps()."""
+    from .trap_basis import validate_center_traps
+    center_traps = validate_center_traps(center_traps)
     if layers is None:
         layers = []
 
@@ -244,6 +247,7 @@ def analyze_traps(
     params[wwcore.PEFT] = peft
     params[wwcore.INVERSE] = False
     params["rng"] = remove_traps_ops._normalize_trap_rng(rng=rng)
+    params["center_traps"] = center_traps
     params["trap_burden"] = bool(trap_burden)
     params["trap_burden_variant"] = trap_burden_variant
     params["top_sector_l"] = int(top_sector_l)

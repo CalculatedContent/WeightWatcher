@@ -48,7 +48,7 @@ jobs:
           python -c 'import torch; assert torch.version.cuda is None and not torch.cuda.is_available()'
           python -m pytest -v -s -ra --tb=short --durations=15 \
             tests/test_trap_matching.py tests/test_trap_robustness.py \
-            tests/test_trap_robustness_extended.py \
+            tests/test_trap_robustness_extended.py tests/test_trap_original_basis.py \
             --junitxml=trap-robustness-results.xml | tee trap-robustness.log
       - name: Extract numerical study records
         if: always()

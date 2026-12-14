@@ -403,6 +403,9 @@ WeightWatcher will analyze your model, layer-by-layer, and show you where these 
 
 Use `traps=True` for a count per layer. It aliases `randomize=True`.
 Both default to `False`. Enabling both runs the randomized analysis once.
+The randomized matrix is mean-centered before trap detection by default;
+pass `center_traps=False` to keep the global mean. Original weights and
+the original weight spectrum are not centered.
 
 ```python
 details = watcher.analyze(traps=True, plot=False)
@@ -431,11 +434,18 @@ share the same permutation.
 
 ```python
 robustness, matches = watcher.analyze_trap_robustness(
-    layers=[1, 2], seed=42, overlap_threshold=0.9, return_matches=True,
+    layers=[1, 2], seed=42, center_traps=True, return_matches=True,
 )
 print(robustness[["layer_id", "n_traps_1", "n_traps_2", "n_matched",
                   "mean_matched_overlap", "reproducibility"]])
+print(matches[["original_mode_1", "original_mode_2",
+               "projection_mass_1", "projection_mass_2"]])
 ```
+
+Matching defaults to a unique paired original SVD mode, with ambiguous
+degenerate blocks and collisions reported separately. Use
+`match_method="matrix", center_traps=False` for the previous uncentered
+three-cosine criterion.
 
 <details>
 <summary>Trap burden metrics and example spectra</summary>

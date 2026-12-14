@@ -183,7 +183,7 @@ def test_full_trap_overlap_uses_the_original_unpermuted_basis(inputs):
     permutation = state["permuted_ids"][int(rows.iloc[0].layer_id)]
     np.testing.assert_allclose(permuted.ravel(), original.ravel()[permutation])
     u0, s0, vh0 = np.linalg.svd(original)
-    u, s, vh = np.linalg.svd(permuted)
+    u, s, vh = np.linalg.svd(permuted - permuted.mean())
     for row in rows.itertuples():
         i = int(row.perm_mode_index) - 1
         trap = s[i] * np.outer(u[:, i], vh[i])

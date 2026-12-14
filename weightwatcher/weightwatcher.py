@@ -3476,7 +3476,7 @@ class WeightWatcher:
                 inverse = False,
                 include_moe_experts=False,
                 vector_entropy_thresholds=None,
-                traps=False
+                traps=False, center_traps=True
                 ):
         """
         Analyze the weight matrices of a model.
@@ -3659,6 +3659,8 @@ class WeightWatcher:
         
         params[PLOT] = plot
         params[RANDOMIZE] = randomize or traps
+        from .trap_basis import validate_center_traps
+        params["center_traps"] = validate_center_traps(center_traps)
         params[MP_FIT] = mp_fit
         #params[NORMALIZE] = normalize   #removed 0.6.5
         params[GLOROT_FIT] = glorot_fix
@@ -3835,20 +3837,27 @@ class WeightWatcher:
                                 overlap_threshold=0.9, seed=None, return_matches=False,
                                 svd_method=FAST_SVD, start_ids=DEFAULT_START_ID,
                                 min_evals=DEFAULT_MIN_EVALS, max_evals=DEFAULT_MAX_EVALS,
-                                max_N=DEFAULT_MAX_N):
-        """Match all traps in original coordinates across independent entry shuffles.
+                                max_N=DEFAULT_MAX_N, center_traps=True,
+                                match_method="original_basis", min_projection_mass=0.0,
+                                degeneracy_rtol=1e-6):
+        """Match traps across independent entry shuffles in the original W SVD.
 
-        Return a DataFrame per layer and permutation pair. With return_matches=True,
-        also return a table of individual matches and unmatched detections.
-        The threshold applies to the absolute cosines of the reconstructed matrix
-        and both of its leading singular vectors. Run and trap IDs start at one.
+        By default center each shuffled matrix before fitting/detection. Set
+        center_traps=False to retain the global mean. The original basis is
+        always computed from uncentered W. Match unique paired original modes;
+        report projection mass separately (min_projection_mass is optional).
+        Degenerate blocks and collisions are ambiguous. Use match_method="matrix"
+        for the former three-cosine criterion and its overlap_threshold.
+        Run and trap IDs are one-based; original SVD mode indices are zero-based.
         """
         from . import trap_robustness
         return trap_robustness.analyze_trap_robustness(
             self, model=model, layers=layers, n_permutations=n_permutations,
             overlap_threshold=overlap_threshold, seed=seed, return_matches=return_matches,
             svd_method=svd_method, start_ids=start_ids, min_evals=min_evals,
-            max_evals=max_evals, max_N=max_N,
+            max_evals=max_evals, max_N=max_N, center_traps=center_traps,
+            match_method=match_method, min_projection_mass=min_projection_mass,
+            degeneracy_rtol=degeneracy_rtol,
         )
 
     def analyze_traps(self, model=None, layers=[],
@@ -3882,7 +3891,8 @@ class WeightWatcher:
                 max_bulk_modes_per_layer=None,
                 bulk_sampling_seed=None,
                 bulk_sampling_strategy="all",
-                allow_bulk_without_mp_edges=False):
+                allow_bulk_without_mp_edges=False,
+                center_traps=True):
         """Analyze randomized correlation traps and return one row per trap.
 
         This method follows the randomized/permuted trap workflow:
@@ -3901,6 +3911,10 @@ class WeightWatcher:
         rng : None, int, or numpy.random.RandomState
             Optional random source used for reversible trap permutations.
             Passing the same seed/object makes trap detection reproducible across runs.
+        center_traps : bool, default True
+            Subtract the shuffled matrix's global mean before MP fitting and SVD.
+            False retains the historical uncentered detector. Model weights and
+            the original singular-vector basis are not centered.
         trap_burden_mode : {"fast", "full"}
             The default fast mode reuses the permuted basis. Full mode restores
             the original matrix and compares its singular vectors with those
@@ -3955,6 +3969,7 @@ class WeightWatcher:
             bulk_sampling_seed=bulk_sampling_seed,
             bulk_sampling_strategy=bulk_sampling_strategy,
             allow_bulk_without_mp_edges=allow_bulk_without_mp_edges,
+            center_traps=center_traps,
         )
 
     def analyze_bulk_modes(self, bulk_ids_by_layer=None, layers=None, randomized_model=None, trap_state=None, **kwargs):
@@ -4025,6 +4040,8 @@ class WeightWatcher:
         if len(ww_layer.Wmats) != 1:
             return ([], {}) if params.get("return_artifacts") else []
 
+        from .trap_basis import center_randomized_matrix
+        original_Wmats = ww_layer.Wmats
         original_basis_cache = None
         if params.get("compute_original_basis", True):
             original_basis_cache = self.compute_original_basis_for_traps(ww_layer, params=params)
@@ -4042,6 +4059,9 @@ class WeightWatcher:
             ww_layer.Wmats = [ww_layer.Wmats[0].reshape(-1)[ww_layer.permute_ids[0]].reshape(ww_layer.Wmats[0].shape)]
         else:
             self.apply_permute_W(ww_layer, params)
+        # Center only the analysis matrix, never the model or original basis.
+        centered = params.get("center_traps", True)
+        ww_layer.Wmats = [center_randomized_matrix(ww_layer.Wmats[0], centered)]
         self.apply_trap_mp_fit(ww_layer, params=params)
         if params.get("already_randomized", False) and len(getattr(ww_layer, "permute_ids", [])) == 0:
             raise ValueError(
@@ -4051,7 +4071,8 @@ class WeightWatcher:
         trace_event("analyze_traps_layer_start", phase="analyze_traps", layer_id=int(ww_layer.layer_id), layer_name=ww_layer.name, trap_burden_mode=params.get("trap_burden_mode"), bulk_mode_sample=params.get("bulk_mode_sample"), cached=bool(params.get("already_randomized", False)))
         W_perm = ww_layer.Wmats[0].astype(float)
         U_perm, S_perm, Vh_perm = svd_full(W_perm, method=params[SVD_METHOD])
-        trap_mode_indices = self.identify_trap_mode_indices(ww_layer, params=params, svals=S_perm, evals_desc=S_perm*S_perm)
+        trap_mode_indices = (self.identify_trap_mode_indices(ww_layer, params=params, svals=S_perm, evals_desc=S_perm*S_perm)
+                             if S_perm.size and S_perm[0] > 0 else [])
         bulk_stats = self.compute_bulk_trap_reference_metrics(ww_layer, trap_mode_indices, params=params) if params.get("compute_full_bulk_reference", True) else self.compute_fast_bulk_trap_reference_metrics(ww_layer, U_perm, S_perm, Vh_perm, trap_mode_indices, params=params)
         trap_rows=[]; artifacts=[]
         pids = np.asarray(ww_layer.permute_ids[0]) if len(getattr(ww_layer,'permute_ids',[]))>0 else None
@@ -4068,7 +4089,11 @@ class WeightWatcher:
         layer_state={"layer_id": int(ww_layer.layer_id), "name": ww_layer.name, "longname": ww_layer.longname, "permuted_ids": pids, "permute_fingerprint": fp, "W_perm_shape": tuple(W_perm.shape), "U_perm": U_perm, "S_perm": S_perm, "Vh_perm": Vh_perm, "trap_mode_indices": [int(i) for i in trap_mode_indices], "artifacts": artifacts, "trap_rows": trap_rows, "bulk_stats": bulk_stats, "already_randomized": bool(params.get('already_randomized',False))}
         trace_event("trap_artifacts_cached", phase="analyze_traps", layer_id=int(ww_layer.layer_id), trap_count=len(artifacts), cached=True)
         trace_event("analyze_traps_layer_end", phase="analyze_traps", layer_id=int(ww_layer.layer_id), trap_count=len(trap_rows))
-        if not params.get("already_randomized", False): self.apply_unpermute_W(ww_layer, params)
+        layer_state["center_traps"] = bool(centered)
+        # Restore the uncentered model/view, not the centered analysis matrix.
+        ww_layer.Wmats = original_Wmats
+        if not params.get("already_randomized", False):
+            ww_layer.permute_ids = []
         return (trap_rows, layer_state) if params.get("return_artifacts") else trap_rows
 
     def compute_trap_delta(self, eval_perm, mp_bulk_max):
@@ -5183,6 +5208,8 @@ class WeightWatcher:
                 np.random.shuffle(Wrand)
                 W = Wrand.reshape(W.shape)
                 W = W.astype(float)
+                if params.get("center_traps", False):
+                    W -= W.mean()
                 logger.debug("Running Randomized Full SVD")
                 sv = svd_vals(W, method=params[SVD_METHOD])
                 sv = sv.flatten()
@@ -6388,13 +6415,18 @@ class WeightWatcher:
 
     def remove_traps(self, randomized_model=None, layers=[], trap_indices=None, traps=None, seed=None, rng=None, pool=True, plot=True,
                      verify_traps=False, return_analyze=False, start_ids=DEFAULT_START_ID, svd_method=FAST_SVD,
-                     base_model=None, peft=DEFAULT_PEFT, trap_state=None, trap_artifacts=None, bulk_ids_by_layer=None, mode_type="trap"):
-        """Remove selected randomized MP/TW traps from dense layers."""
+                     base_model=None, peft=DEFAULT_PEFT, trap_state=None, trap_artifacts=None, bulk_ids_by_layer=None, mode_type="trap",
+                     center_traps=True):
+        """Remove selected randomized MP/TW traps from dense layers.
+
+        Cached removal uses the supplied decomposition; center_traps controls
+        trap detection if artifacts must be recomputed.
+        """
         return remove_traps_ops.remove_traps(
             self, randomized_model=randomized_model, layers=layers, trap_indices=trap_indices, traps=traps, seed=seed, rng=rng,
             pool=pool, plot=plot, verify_traps=verify_traps, return_analyze=return_analyze,
             start_ids=start_ids, svd_method=svd_method, base_model=base_model, peft=peft, trap_state=trap_state, trap_artifacts=trap_artifacts,
-            bulk_ids_by_layer=bulk_ids_by_layer, mode_type=mode_type
+            bulk_ids_by_layer=bulk_ids_by_layer, mode_type=mode_type, center_traps=center_traps
         )
 
     def remove_modes(self, mode_ids_by_layer, mode_type="trap", randomized_model=None, trap_state=None, **kwargs):

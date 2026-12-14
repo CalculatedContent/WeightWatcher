@@ -10,7 +10,8 @@ import weightwatcher.RMT_Util as rmt
 
 
 PLANTED = {(2, 3): 5.0, (12, 17): -3.0, (8, 11): 2.0}
-OPTIONS = dict(seed=42, svd_method="accurate")
+# Preserve the previous matching/centering contract as an explicit regression.
+OPTIONS = dict(seed=42, svd_method="accurate", match_method="matrix", center_traps=False)
 
 
 def _model(planted=True, depth=1):

@@ -220,6 +220,9 @@ def collect_trap_artifacts(ww, ww_layer, params=None, seed=None, rng=None):
 
     ww.apply_normalize_Wmats(analysis_layer, params)
     ww.apply_permute_W(analysis_layer, params, rng=rng)
+    from .trap_basis import center_randomized_matrix
+    analysis_layer.Wmats = [center_randomized_matrix(analysis_layer.Wmats[0],
+                                                     params.get("center_traps", True))]
     permute_fingerprint = None
     if len(analysis_layer.permute_ids) > 0:
         perm_arr = np.asarray(analysis_layer.permute_ids[0])
@@ -357,7 +360,10 @@ def _trap_indices_from_traps_df(traps):
 
 def remove_traps(ww, randomized_model=None, layers=[], trap_indices=None, traps=None, seed=None, rng=None, pool=True, plot=True,
                  verify_traps=False, return_analyze=False, start_ids=DEFAULT_START_ID, svd_method=FAST_SVD,
-                 base_model=None, peft=DEFAULT_PEFT, trap_state=None, trap_artifacts=None, bulk_ids_by_layer=None, mode_type="trap"):
+                 base_model=None, peft=DEFAULT_PEFT, trap_state=None, trap_artifacts=None, bulk_ids_by_layer=None, mode_type="trap",
+                 center_traps=True):
+    from .trap_basis import validate_center_traps
+    center_traps = validate_center_traps(center_traps)
     bulk = mode_type == "bulk" or bulk_ids_by_layer is not None
     if bulk and (trap_indices is not None or traps is not None):
         raise ValueError("Pass either trap_indices/traps or bulk_ids_by_layer, not both.")
@@ -384,6 +390,7 @@ def remove_traps(ww, randomized_model=None, layers=[], trap_indices=None, traps=
     params[SVD_METHOD] = svd_method
     params[PEFT] = peft
     params["seed"] = seed
+    params["center_traps"] = center_traps
     params["rng"] = _normalize_trap_rng(rng=rng, seed=seed)
 
     if not ww.__class__.valid_params(params):

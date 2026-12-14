@@ -43,6 +43,7 @@ def _probe(w, seed=42, n_permutations=2, threshold=0.9):
     summary, matches = watcher.analyze_trap_robustness(
         n_permutations=n_permutations, seed=seed, svd_method="accurate",
         overlap_threshold=threshold, return_matches=True,
+        match_method="matrix", center_traps=False,
     )
     assert len(summary) == n_permutations * (n_permutations - 1) // 2
     assert set(zip(summary.run_1, summary.run_2)) == set(

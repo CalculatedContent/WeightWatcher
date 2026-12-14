@@ -114,9 +114,9 @@ def test_bulk_selection_removes_only_requested_modes_once(analyzed, removal):
     assert torch.equal(out[0].weight, original[0].weight)
     indices = [state["layers"][2]["bulk_id_to_svd_index"][i] for i in (1, 2)]
     matrix = original[1].weight.detach().numpy().astype(float)
-    u, s, vh = np.linalg.svd(matrix, full_matrices=False)
+    u, s, vh = np.linalg.svd(matrix - matrix.mean(), full_matrices=False)
     s[indices] = 0
-    np.testing.assert_allclose(out[1].weight.detach().numpy(), (u * s) @ vh, atol=1e-6)
+    np.testing.assert_allclose(out[1].weight.detach().numpy(), (u * s) @ vh + matrix.mean(), atol=1e-6)
 
 
 @pytest.mark.parametrize("by_id", [False, True], ids=["dataframe", "mode-ids"])

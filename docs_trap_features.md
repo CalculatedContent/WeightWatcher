@@ -1,6 +1,6 @@
 # Correlation traps in WeightWatcher
 
-A correlation trap is a spectral spike that survives shuffling the entries of a weight matrix. Use `analyze(traps=True)` for a layer summary, `analyze_traps()` for individual candidates, and `remove_traps()` to ablate selected candidates in a randomized copy.
+A correlation trap is a spectral spike that survives shuffling the entries of a weight matrix. By default the shuffled matrix is globally mean-centered before fitting the spectrum and identifying traps. Use `center_traps=False` to retain the historical uncentered detector. This does not center the original model or alter its weights. Individual reconstructed rank-one modes of a centered matrix need not each have zero mean. Use `analyze(traps=True)` for a layer summary, `analyze_traps()` for individual candidates, and `remove_traps()` to ablate selected candidates in a randomized copy.
 
 ## Screen layers
 
@@ -45,27 +45,41 @@ same original layer. It leaves the model and its weights unchanged.
 ```python
 robustness, matches = watcher.analyze_trap_robustness(
     model=model, layers=layers, n_permutations=2, seed=42,
-    overlap_threshold=0.9, return_matches=True,
+    center_traps=True, return_matches=True,
 )
 print(robustness[["layer_id", "n_traps_1", "n_traps_2", "n_matched",
                   "mean_matched_overlap", "reproducibility"]])
-print(matches[["trap_id_1", "trap_id_2", "matched", "overlap",
-               "left_overlap", "right_overlap", "peak_1", "peak_2"]])
+print(matches[["trap_id_1", "trap_id_2", "matched", "original_mode_1",
+               "original_mode_2", "projection_mass_1", "projection_mass_2"]])
 ```
 
-For each selected layer with a single 2-D weight matrix, each run shuffles the
-original entries once. The MP fit and trap detector share one decomposition of
-that shuffled matrix. For each detected mode, WeightWatcher reconstructs
-`sigma * outer(u, v)` and reverses the entry permutation. This can change the
-rank, so it computes the leading left and right singular vectors of the
-reconstructed matrix in the original coordinates.
+For each selected layer with a single 2-D weight matrix, compute the SVD
+of the original, uncentered weight matrix once. Independently shuffle and
+center the entries for each run, then fit MP and detect traps using the
+same centered spectrum. For each trap reconstruct `sigma * outer(u, v)`
+and reverse the entry permutation. Entry shuffling can change rank, so
+recompute the leading left and right singular vectors in original coordinates.
 
-Each possible pair gets three scores in [0, 1]. `overlap` is the absolute
-cosine between the flattened reconstructed matrices. `left_overlap` and
-`right_overlap` are the absolute cosines between corresponding leading
-vectors. All three must meet `overlap_threshold` (default 0.9). The one-to-one
-assignment maximizes the number of qualifying pairs, breaking ties by total
-matrix overlap. Trap order and singular-vector signs may change between runs.
+The default `match_method="original_basis"` assigns each trap to the paired
+original SVD mode maximizing `abs(u0[:, i].T @ T @ v0[i, :])**2 / ||T||_F**2`.
+A match requires the same unique, nondegenerate original mode in both
+runs. The projection mass measures how much of the entire trap lies in
+that original rank-one direction; separate left/right maxima and paired
+factor scores are also reported. Mode IDs are zero-based, with 0 the largest
+original singular value. No original zero-singular-value mode can be
+matched. Nearly equal singular values (relative tolerance
+`degeneracy_rtol=1e-6`) are considered a block; block energy is reported
+but individual identities are ambiguous. Many-to-one collisions and tied
+dominant scores are also ambiguous. `min_projection_mass` is an optional
+absolute floor on both projection masses (default 0, no calibrated floor).
+Recurrence alone does not establish statistical significance or harmful
+correlation.
+
+Use `match_method="matrix"` for the previous criterion: the absolute
+Frobenius cosine of the unpermuted matrices and both leading-vector cosines
+must meet `overlap_threshold` (default 0.9). These three overlap metrics
+remain diagnostic columns in either method. To reproduce old results,
+also pass `center_traps=False`.
 
 - The default result has one row per layer and pair of runs. Five permutations
   give ten pairwise comparisons per layer using only five shuffles.
@@ -117,7 +131,7 @@ else:
         assert ablated is trial
 ```
 
-`remove_traps()` subtracts the selected rank-one components **in place** from the supplied randomized model. Its weights remain in shuffled order. The example keeps both the original model and the untouched shuffled baseline for comparison. For independent trials, copy that baseline again and reuse the matching state and rows. Cached removal reuses the singular vectors without another SVD.
+`remove_traps()` subtracts the selected rank-one components **in place** from the supplied randomized model. Its weights remain in shuffled order. The example keeps both the original model and the untouched shuffled baseline for comparison. For independent trials, copy that baseline again and reuse the matching state and rows. Cached removal reuses the singular vectors without another SVD. With centering enabled the cache represents the centered shuffled matrix, while the randomized model retains its original mean; cached subtraction removes the selected centered-spectrum rank-one components from the raw randomized model. For uncached detection in removal, use the same `center_traps` setting as analysis.
 
 ## Interpret the diagnostics
 

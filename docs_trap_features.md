@@ -98,6 +98,185 @@ also pass `center_traps=False`.
 Two permutations give one comparison. The score describes agreement for
 those draws and does not estimate a significance level.
 
+## Screen potentially benign and non-benign traps
+
+The robustness method checks whether independently detected traps recur
+in the singular-vector basis of the **original, unpermuted weight matrix**.
+It does not by itself distinguish harmless structure from structure that
+degrades model performance. Treat the following as a screening protocol,
+not a validated benign/non-benign classifier.
+
+### 1. Compare the raw and mean-centered detectors
+
+Run the two analyses on the same model and layers with identical permutation
+seeds, using more than two independent permutations when feasible. Centering
+subtracts the global mean from each shuffled analysis matrix before the
+MP/TW detector and does not alter the original matrix or its SVD basis.
+
+```python
+nperm = 8
+options = dict(model=model, layers=layers, n_permutations=nperm,
+               seed=42, return_matches=True, match_method="original_basis")
+raw_summary, raw_matches = watcher.analyze_trap_robustness(
+    center_traps=False, **options,
+)
+centered_summary, centered_matches = watcher.analyze_trap_robustness(
+    center_traps=True, **options,
+)
+
+summary_cols = ["layer_id", "run_1", "run_2", "n_traps_1", "n_traps_2",
+                "n_matched", "n_ambiguous_1", "n_ambiguous_2", "reproducibility"]
+for label, result in [("raw", raw_summary), ("centered", centered_summary)]:
+    print(label)
+    print(result[summary_cols])
+```
+
+### 2. Check the original-mode identity and projection mass
+
+For each unpermuted trap matrix T, the paired projection mass of original
+SVD mode i is
+
+`q_i = abs(u0[:, i].T @ T @ v0[i, :])**2 / ||T||_F**2`.
+
+The default matcher finds the dominant paired mode in the original SVD
+and checks whether the same unique, nondegenerate mode recurs. The left
+and right leading-vector projections are additional diagnostics; their
+independent maxima can differ. The paired score measures the fraction of
+the entire reconstructed trap energy lying in one original rank-one mode.
+A stable mode index with little projection mass is weaker evidence than
+a stable index with a concentrated projection.
+
+Inspect matched AND unmatched rows before interpreting a result:
+
+```python
+cols = ["layer_id", "run_1", "run_2", "matched",
+        "original_mode_1", "original_mode_2",
+        "projection_mass_1", "projection_mass_2",
+        "projection_margin_1", "projection_margin_2",
+        "match_status_1", "match_status_2"]
+
+def mode_recurrence(matches, nperm):
+    # Each mode can contribute at most one unambiguous match per pair.
+    matched = matches.loc[matches["matched"].eq(True)]
+    result = matched.groupby(["layer_id", "original_mode_1"]).agg(
+        matched_pairs=("matched", "size"),
+        min_mass_1=("projection_mass_1", "min"),
+        min_mass_2=("projection_mass_2", "min"),
+        median_mass_1=("projection_mass_1", "median"),
+        median_mass_2=("projection_mass_2", "median"),
+    )
+    result["pair_recurrence"] = result["matched_pairs"] / (nperm * (nperm - 1) / 2)
+    return result
+
+for label, matches in [("raw", raw_matches), ("centered", centered_matches)]:
+    print(label)
+    print(matches[cols])
+    print(mode_recurrence(matches, nperm))
+```
+
+With eight permutations there are 28 pair comparisons per layer, not 28
+independent experiments. A fraction of 1 indicates that a unique mode
+matched in every pair. Compare the same layer and original mode in the raw
+and centered tables, not just total trap counts. Absence from the matched
+table alone does not mean a trap disappeared; check the unmatched rows,
+detected counts and ambiguous mode blocks as well. A layer with no detected
+traps in either run has undefined reproducibility, not zero reproducibility.
+The projection margin is the difference between the largest and next-largest
+candidate mode/block scores. The singular gap and block information help
+distinguish a single vector from a nearly degenerate subspace.
+
+An optional `min_projection_mass` rejects weak individual matches, but its
+default is zero (no positive calibrated cutoff). Choose any threshold using
+independent controls and held-out calibration, not by forcing a particular
+checkpoint to pass. `overlap_threshold` applies only to the legacy
+`match_method="matrix"` criterion.
+
+### 3. Interpret the spectral evidence
+
+| Observation | Interpretation |
+| --- | --- |
+| Diffuse trap is present without centering but disappears when the mean is removed | Potentially benign, mean-dependent structure. The mean may still matter functionally. |
+| Trap survives centering, repeatedly maps to the same original singular-vector mode and has substantial projection mass | Potentially non-benign; a candidate for a functional ablation experiment. |
+| Trap survives centering but maps to different modes, has weak projection, or has tied/colliding/degenerate assignments | Unstable or ambiguous; report the uncertainty rather than force an individual identity. |
+
+Centering is a test for sensitivity to the global mean, not a test of
+functional benignness. A centered detector may also miss genuinely important
+structure. Independently distributed heavy-tailed entries and localized
+outliers can yield stable traps even when there is no learned dependence.
+
+For calibration, repeat the protocol on initialization checkpoints,
+lower-learning-rate or otherwise well-generalizing checkpoints, independently
+entry-shuffled copies of the same weight matrix (exact marginal-preserving
+null), and independent Gaussian or heavy-tailed matrices with comparable
+shape and scale. Use each control matrix's own original basis; its mode
+indices are not the same vectors as those of the trained model. Planted
+outliers and deliberate collisions are useful positive and ambiguity
+controls. Report detection, recurrence and projection-mass distributions
+over independent matrices/seeds rather than treating overlapping
+permutation pairs as independent samples.
+
+### 4. Validate potentially non-benign traps with controlled ablation
+
+Spectral stability establishes reproducibility, not harmfulness. Compare
+held-out accuracy, loss or perplexity before and after an intervention
+on copies of the **original** trained model. Use the same evaluation
+dataset, inference settings and seeds. Keep the original checkpoint
+unchanged and include sham/no-change and comparable perturbation controls.
+
+For example, to test the effect of the corresponding original paired SVD
+mode, use a partial rank-one ablation on the original PyTorch dense weight.
+This example is specifically for the single Linear layer `model[0]`
+(`layer_id=1`) introduced above. In a larger model, map the reported
+layer ID to its actual weight tensor first.
+
+```python
+from copy import deepcopy
+import torch
+
+stable = centered_matches.loc[centered_matches["matched"].eq(True)
+                              & centered_matches["layer_id"].eq(1)]
+if not stable.empty:
+    # Illustrative choice; in a study select the candidate using
+    # recurrence, projection mass and independent calibration.
+    mode = int(stable.iloc[0]["original_mode_1"])
+    trial = deepcopy(model)
+    baseline = deepcopy(model)
+    control = deepcopy(model)
+
+    with torch.no_grad():
+        W = baseline[0].weight.detach().double()
+        U, S, Vh = torch.linalg.svd(W, full_matrices=False)
+        # Example control: a different nonzero original mode.
+        other = next((j for j in range(len(S))
+                      if j != mode and S[j].item() > 0), None)
+        if other is not None and S[mode].item() > 0:
+            # Equal Frobenius perturbation magnitudes for target and control.
+            delta = 0.1 * torch.minimum(S[mode], S[other])
+            trial[0].weight.copy_(W - delta * torch.outer(U[:, mode], Vh[mode]))
+            control[0].weight.copy_(W - delta * torch.outer(U[:, other], Vh[other]))
+
+            # Evaluate baseline, trial and control using your existing
+            # held-out evaluation function. Repeat for multiple controls,
+            # perturbation strengths and independent checkpoints.
+```
+
+This tests a partial ablation of the original SVD direction, **not** exact
+removal of the generally higher-rank unpermuted trap matrix. The cached trap
+ablation workflow below removes a selected component in shuffled
+coordinates. For an exact trap-component intervention on the original
+model, reverse the same recorded entry permutation on that component
+and convert it back to the original tensor orientation and normalization
+before subtraction. Do not evaluate the shuffled model as if it were
+the original model, and do not confuse an original SVD mode index with
+a run-local trap ID.
+
+A reproducible held-out improvement from targeted removal beyond matched
+controls is evidence that the targeted structure was detrimental at that
+intervention strength. A lack of improvement does not prove benignness;
+report inconclusive results, uncertainty, and possible performance
+tradeoffs. The spectral screening method does not automate this
+functional classification.
+
 ## Cache the decomposition and remove one trap
 
 `randomize_model()` deep-copies the model and shuffles eligible matrices. The watcher now points to the randomized copy. Keep `pool` and `start_ids` consistent and restrict analysis to the layer IDs in the returned state. The default `return_artifacts=True` requires the randomized model and returns both the table and the updated state.

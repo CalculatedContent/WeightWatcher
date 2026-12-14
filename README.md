@@ -447,6 +447,50 @@ degenerate blocks and collisions reported separately. Use
 `match_method="matrix", center_traps=False` for the previous uncentered
 three-cosine criterion.
 
+#### Screen potentially benign and non-benign traps using spectral stability
+
+Spectral stability is a diagnostic, **not a validated classifier of harmful
+traps**. Run both the uncentered and mean-centered detector on the same
+original model and compare the original SVD mode identities:
+
+```python
+options = dict(model=model, layers=[1, 2], n_permutations=8,
+               seed=42, return_matches=True)
+raw_summary, raw_matches = watcher.analyze_trap_robustness(
+    center_traps=False, **options,
+)
+centered_summary, centered_matches = watcher.analyze_trap_robustness(
+    center_traps=True, **options,
+)
+
+columns = ["layer_id", "run_1", "run_2", "matched",
+           "original_mode_1", "original_mode_2",
+           "projection_mass_1", "projection_mass_2",
+           "match_status_1", "match_status_2"]
+print(raw_matches[columns])
+print(centered_matches[columns])
+```
+
+Interpret the results using three complementary diagnostics: recurrence of
+the same original singular-vector mode across independent permutations,
+survival after mean-centering, and the fraction of trap energy projected
+onto that original mode.
+
+| Spectral behavior | Interpretation |
+| --- | --- |
+| Diffuse, mean-dependent trap that disappears after centering | Potentially benign global-mean effect; not proof of benignness |
+| Centering-resistant trap with recurring original mode and substantial projection mass | Candidate non-benign trap; prioritize for validation |
+| Weak projection, inconsistent identity, collision or degenerate mode block | Ambiguous; do not assign an individual stable identity |
+
+A recurrent trap can also arise from independent heavy-tailed entries.
+There is no universal calibrated projection-mass cutoff, and recurrence
+is not a significance level. Confirm harmfulness with a controlled
+ablation in the original model and held-out evaluation: removal should
+improve generalization relative to the unchanged model and appropriate
+matched controls. See the [spectral stability and ablation
+protocol](./docs_trap_features.md#screen-potentially-benign-and-non-benign-traps)
+for detailed instructions, mode-level recurrence summaries, and examples.
+
 <details>
 <summary>Trap burden metrics and example spectra</summary>
 

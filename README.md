@@ -204,6 +204,19 @@ generalized Marchenko–Pastur/Silverstein Stieltjes equation, not a tail-only
 power-law regression. The default `pl_package="ww"` still uses the original
 WeightWatcher estimator.
 
+The default Silverstein fit tries initial population exponents of 1.2, 1.5,
+2.0, 2.4, 3.0, 4.0, 5.0 and 6.0. It selects the lowest soft-L1 solver
+cost among converged fits with at least two candidate modes. This runs
+eight optimizations per eligible matrix. Pass `silverstein_alpha_init=2.4`
+to `analyze` to reproduce the 0.9.1 single start, or pass a list such as
+`[1.5, 2.4, 4.0]` for a smaller sweep.
+
+The output includes `silverstein_alpha_init` (winning start),
+`silverstein_cost`, `silverstein_n_starts`, `silverstein_n_valid_starts`
+and `silverstein_alpha_spread` (max minus min fitted alpha across usable
+starts, NaN for fewer than two). A large spread indicates sensitivity
+to initialization. The selected fit can still be poorly identified.
+
 Use the opt-in population-covariance estimator:
 
 ~~~python

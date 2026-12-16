@@ -37,5 +37,74 @@ def test_analyze_default_and_legacy():
     default = analyze(None)
     assert legacy.silverstein_n_starts == 1
     assert legacy.silverstein_alpha_init == 2.4
-    assert default.silverstein_n_starts == len(DEFAULT_ALPHA_STARTS)
-    assert default.silverstein_cost <= legacy.silverstein_cost
+    assert default.silverstein_n_starts == 1
+    assert default.silverstein_init_source in ("sharp_mp", "mle")
+    assert default.silverstein_objective == "joint"
+    multi = analyze("multistart")
+    assert multi.silverstein_n_starts == len(DEFAULT_ALPHA_STARTS)
+    assert multi.silverstein_cost <= legacy.silverstein_cost
+    cdf = watcher.analyze(pl_package="silverstein", silverstein_alpha_init="mle",
+                          silverstein_objective="cdf", plot=False, savefig=False).iloc[0]
+    assert cdf.silverstein_objective == "cdf"
+    assert cdf.silverstein_init_source == "mle"
+    assert cdf.silverstein_n_starts == 1
+
+
+@pytest.mark.parametrize("method", ["sharp_mp", "mle"])
+def test_seed_uses_retained_spectrum_and_runs_the_solver(method):
+    from weightwatcher.WW_sharp_mp import fit_sharp_mp
+    from weightwatcher.WW_powerlaw import WWFit
+    from weightwatcher.WW_silverstein import _population, silverstein_cdf
+    tau, w = _population(np.array([2., .3, 0., np.log(1.5)]), np)
+    z, F = silverstein_cdf(tau, w, .5)
+    x = np.interp((np.arange(128) + .5) / 128, F, z)
+    seed = WWFit(x).alpha if method == "mle" else fit_sharp_mp(x, (128, 256))["alpha"]
+    result = fit_silverstein(np.r_[1e10, x[::-1]], (256, 129),
+                             omit_top=1, alpha_init=method)
+    assert result["init_source"] == method
+    assert result["init_raw"] == pytest.approx(seed)
+    assert result["n_starts"] == 1
+    ref = fit_silverstein(x, (128, 256), alpha_init=np.clip(seed, 1.08, 6.5))
+    assert result["alpha"] == pytest.approx(ref["alpha"])
+    assert result["cost"] == pytest.approx(ref["cost"])
+
+
+def test_fallback_is_only_for_seed_failure(monkeypatch):
+    import weightwatcher.WW_sharp_mp as mp
+    monkeypatch.setattr(mp, "fit_sharp_mp", lambda *a, **kw: {"converged": False})
+    x = np.geomspace(1., 1.02, 48)
+    auto = fit_silverstein(x, (48, 96))
+    assert auto["init_source"] == "mle"
+    assert auto["init_raw"] > 6.5
+    assert auto["init_clipped"]
+    assert auto["alpha_init"] == 6.5
+    assert auto["n_starts"] == 1
+    with pytest.raises(ValueError, match="Slope-MP"):
+        fit_silverstein(x, (48, 96), alpha_init="sharp_mp")
+
+
+def test_bad_method_and_objective():
+    x = np.arange(1, 33)
+    with pytest.raises(ValueError, match="alpha_init"):
+        fit_silverstein(x, (32, 64), alpha_init="invalid")
+    with pytest.raises(ValueError, match="objective"):
+        fit_silverstein(x, (32, 64), objective="invalid")
+
+
+@pytest.mark.parametrize("backend", ["cpu", "jax_cpu"])
+def test_cdf_only_fit(backend):
+    if backend == "jax_cpu":
+        pytest.importorskip("jax")
+    from weightwatcher.WW_silverstein import _population, silverstein_cdf
+    tau, w = _population(np.array([2., .3, 0., np.log(1.5)]), np)
+    z, F = silverstein_cdf(tau, w, .5)
+    x = np.interp((np.arange(128) + .5) / 128, F, z)
+    fixed = fit_silverstein(x, (128, 256), alpha_init=2.4, objective="cdf", backend=backend)
+    r = fit_silverstein(x, (128, 256), objective="cdf", backend=backend)
+    assert r["init_source"] == "sharp_mp"
+    assert abs(r["alpha"] - 2.) < abs(fixed["alpha"] - 2.)
+    assert r["converged"]
+    assert r["fit_backend"] == backend
+    assert r["cdf_ks"] < .03
+    assert r["alpha"] == pytest.approx(2., abs=.15)
+    assert r["score"] == pytest.approx(4 * r["cdf_rmse"])

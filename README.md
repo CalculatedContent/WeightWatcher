@@ -23,7 +23,7 @@ It can be used to:
 - layer warning labels: over-trained; under-trained
 
 
-**WeightWatcher 0.9.1 (source)** · [Analysis options](#analysis-options-in-091) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [PR #406](https://github.com/CalculatedContent/WeightWatcher/pull/406)
+**WeightWatcher 0.9.2 (source)** · [Analysis options](#analysis-options-in-092) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [PR #407](https://github.com/CalculatedContent/WeightWatcher/pull/407)
 
 ## Quick Links
 
@@ -58,13 +58,13 @@ Install the latest published package from PyPI.
 python -m pip install weightwatcher
 ```
 
-To install **0.9.1 from source** (which may be newer than the PyPI release):
+To install **0.9.2 from source** (which may be newer than the PyPI release):
 
 ```sh
 git clone https://github.com/CalculatedContent/WeightWatcher.git
 cd WeightWatcher
 python -m pip install .
-python -c "import weightwatcher as ww; print(ww.__version__)"  # 0.9.1
+python -c "import weightwatcher as ww; print(ww.__version__)"  # 0.9.2
 ```
 
 If you already have a checkout, update it to the latest `master` before installing.
@@ -101,7 +101,7 @@ summary = watcher.get_summary(details)
       'stable_rank': 20.90}
 ```
 
-## Analysis options in 0.9.1
+## Analysis options in 0.9.2
 
 The default estimator is still `pl_package="ww"`, the WeightWatcher
 maximum likelihood fit. You can enable each diagnostic independently.
@@ -198,13 +198,17 @@ $\log g$. `detX_val` is the crossing eigenvalue in its original units and
 
 ### Silverstein (experimental)
 
-**New in 0.9.1.** The Silverstein estimator is an opt-in *correlated-population*
+**Introduced in 0.9.1.** The Silverstein estimator is an opt-in *correlated-population*
 alternative to the Sharp MP bulk + empirical Pareto tail fit. It uses the
 generalized Marchenko–Pastur/Silverstein Stieltjes equation, not a tail-only
 power-law regression. The default `pl_package="ww"` still uses the original
 WeightWatcher estimator.
 
-**Initialization.** The default Silverstein fit now runs one population solve.
+**New in 0.9.2.** Use `silverstein_objective="cdf"` for the refined CDF-only fit.
+To measure sensitivity to the starting exponent, set
+`silverstein_alpha_init="multistart"` and inspect `silverstein_alpha_spread`.
+
+**Initialization.** The default Silverstein fit runs one population solve.
 It starts from the Sharp MP (Slope-MP) exponent on the retained spectrum.
 If the slope estimate fails, the WW MLE supplies the starting value.
 This fallback only initializes the solver. A failed Silverstein fit still

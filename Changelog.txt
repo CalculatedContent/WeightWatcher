@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.2] - 2026-12-16
+
+[PR #407](https://github.com/CalculatedContent/WeightWatcher/pull/407) adds controls for testing how the Silverstein population exponent depends on its starting value.
+
+### Changed
+
+- Silverstein now starts from the Slope-MP estimate by default. If Slope-MP cannot supply a starting value, WeightWatcher uses its MLE estimate to initialize the solver. A failed Silverstein solve still reports failure.
+- To reproduce the 0.9.1 fit, set `silverstein_alpha_init=2.4` and `silverstein_objective="joint"`. The joint objective remains the Silverstein default. WeightWatcher still defaults to `pl_package="ww"`.
+
+### Added
+
+- Set `silverstein_objective="cdf"` to fit the cumulative distribution alone. For aspect ratios of at least 0.1, this option refines the grid in the spectral bulk to reduce sensitivity to initialization.
+- Use `silverstein_alpha_init="multistart"` to try eight starting values, or pass a custom sequence. The solver keeps the lowest-cost valid fit. New diagnostics report the seed source, clipping, valid start count and fitted exponent range (`silverstein_alpha_spread`).
+
 ## [0.9.1] - 2026-12-13
 
 Source release: [PR #406](https://github.com/CalculatedContent/WeightWatcher/pull/406). This version adds opt-in research estimators and is not a PyPI publication announcement.

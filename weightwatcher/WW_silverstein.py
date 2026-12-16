@@ -122,15 +122,17 @@ def _population(p, xp):
     return tau, w
 
 
-def _evaluate(p, x, c, xp, jax=None):
+def _evaluate(p, x, c, xp, jax=None, *, objective="joint"):
     tau, w = _population(p, xp)
     z, F, valid = _forward(tau, w, c, xp, jax)
     cf = xp.interp(x, z, F, left=0., right=1.)
     n = x.shape[0]
     u = (xp.arange(n, dtype=x.dtype) + .5) / n
-    win = min(12, max(3, n // 8))
-    residual = xp.concatenate((4 * (cf - u), .25 * xp.log(
-        xp.maximum(cf[win:] - cf[:-win], 1e-9) / (win / n))))
+    residual = 4 * (cf - u)
+    if objective == "joint":
+        win = min(12, max(3, n // 8))
+        residual = xp.concatenate((residual, .25 * xp.log(
+            xp.maximum(cf[win:] - cf[:-win], 1e-9) / (win / n))))
     valid = valid & xp.all(xp.isfinite(residual))
     return xp.where(valid, residual, xp.full_like(residual, 8.)), cf, z, F, valid
 
@@ -141,55 +143,57 @@ def _residual_jax(p, x, c):
     return _evaluate(p, x, c, jnp, jax)[0]
 
 
+def _cdf_residual_jax(p, x, c):
+    import jax
+    import jax.numpy as jnp
+    return _evaluate(p, x, c, jnp, jax, objective="cdf")[0]
+
+
 DEFAULT_ALPHA_STARTS = (1.2, 1.5, 2.0, 2.4, 3.0, 4.0, 5.0, 6.0)
 
 
-def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
-                    alpha_init=None):
-    """Choose the lowest soft-L1 cost among converged, usable fits.
+def _data_start(method, y, n, backend):
+    """Use one tail estimate as a starting exponent, never as the final fit."""
+    from .WW_sharp_mp import fit_sharp_mp
+    from .WW_powerlaw import WWFit
+    from .constants import EVALS_THRESH
 
-    Pass a scalar for one start (2.4 reproduces the 0.9.1 initializer),
-    or a sequence for a custom sweep. The spread describes optimization
-    sensitivity, not statistical uncertainty.
-    """
-    starts = DEFAULT_ALPHA_STARTS if alpha_init is None else alpha_init
-    starts = np.atleast_1d(np.asarray(starts, dtype=float))
-    if (starts.ndim != 1 or not starts.size or not np.isfinite(starts).all()
-            or np.any(starts < 1.08) or np.any(starts > 6.5)):
-        raise ValueError("alpha_init requires finite starts in [1.08, 6.5]")
-    starts = np.unique(starts)
-    fits = []
-    last_error = None
-    for start in starts:
+    if method in ("auto", "sharp_mp", "slope_mp"):
         try:
-            row = _fit_one(eigenvalues, matrix_shape, omit_top=omit_top,
-                           backend=backend, alpha_init=float(start))
-        except (_UnresolvedCDF, FloatingPointError, OverflowError) as exc:
-            last_error = exc
-            continue
-        fits.append(row)
-    if not fits:
-        raise last_error
-    usable = [r for r in fits if r["converged"] and r["k"] >= 2
-              and np.isfinite(r["cost"])]
-    # Preserve the public failure diagnostics if no candidate qualifies.
-    best = min(usable or fits, key=lambda r: r["cost"])
-    best.update(n_starts=len(starts), n_valid_starts=len(usable),
-                alpha_spread=float(np.ptp([r["alpha"] for r in usable]))
-                if len(usable) >= 2 else np.nan)
-    return best
+            mp = fit_sharp_mp(y, (len(y), n), backend=backend)
+            if (mp["converged"] and np.isfinite(mp["tail_ks"])
+                    and np.isfinite(mp["alpha"]) and mp["alpha"] > 1):
+                return "sharp_mp", float(mp["alpha"])
+        except (ValueError, FloatingPointError, OverflowError):
+            if method != "auto":
+                raise
+        if method != "auto":
+            raise ValueError("Slope-MP did not provide a usable Silverstein start")
+    elif method not in ("mle", "ww"):
+        raise ValueError("Unknown Silverstein alpha_init: " + method)
+
+    # Match the standard WeightWatcher MLE cutoff on the retained spectrum.
+    data = y[y > EVALS_THRESH]
+    if len(data) < 8 or data[0] == data[-1]:
+        raise ValueError("Insufficient resolved eigenvalues for an MLE start")
+    alpha = float(WWFit(data).alpha)
+    if not np.isfinite(alpha) or alpha <= 1:
+        raise ValueError("Invalid MLE estimate for Silverstein initialization")
+    return "mle", alpha
 
 
-class _UnresolvedCDF(ValueError):
-    pass
+def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
+                    alpha_init=None, objective="joint"):
+    """Fit one positive spectrum with a data-driven or explicit alpha start.
 
-
-def _fit_one(eigenvalues, matrix_shape, *, omit_top, backend, alpha_init):
-    """Fit one complete, positive squared-singular-value spectrum.
-
-    Alpha and onset describe H, not a direct fit to the empirical tail.
-    A trimmed fit uses the historical effective (M-omit_top)/N geometry.
+    None or "auto" tries Slope-MP, then WW MLE if the seed fails. Pass
+    "sharp_mp" or "mle" for a strict seed, 2.4 for the release 0.9.1 start,
+    or "multistart" or a sequence to minimize cost over several starts.
+    The joint objective uses the CDF and log spacings. Set objective="cdf"
+    to fit just the CDF with the same solver and population family.
     """
+    if objective not in ("joint", "cdf"):
+        raise ValueError("Silverstein objective must be 'joint' or 'cdf'")
     device = resolve_backend(backend)
     try:
         m, n = sorted(operator.index(d) for d in matrix_shape)
@@ -207,6 +211,52 @@ def _fit_one(eigenvalues, matrix_shape, *, omit_top, backend, alpha_init):
     if len(y) < 20 or y[-1] <= 0 or np.any(y <= y[-1] * 1e-12):
         raise ValueError("Silverstein requires at least 20 positive, resolved modes; "
                          "rank-deficient spectra are not supported")
+    method = "auto" if alpha_init is None else alpha_init
+    if isinstance(method, str) and method != "multistart":
+        source, raw = _data_start(method, y, n, backend)
+        starts = np.array([np.clip(raw, 1.08, 6.5)])
+    else:
+        source = "explicit"
+        if isinstance(method, str):
+            method = DEFAULT_ALPHA_STARTS
+        starts = np.atleast_1d(np.asarray(method, dtype=float))
+        if (starts.ndim != 1 or not starts.size or not np.isfinite(starts).all()
+                or np.any(starts < 1.08) or np.any(starts > 6.5)):
+            raise ValueError("alpha_init requires finite starts in [1.08, 6.5]")
+        starts = np.unique(starts)
+        if len(starts) > 1:
+            source = "multistart"
+        raw = None
+    fits = []
+    last_error = None
+    for start in starts:
+        try:
+            row = _fit_one(y, n, omit_top, device, float(start), objective)
+        except (_UnresolvedCDF, FloatingPointError, OverflowError) as exc:
+            last_error = exc
+            continue
+        fits.append(row)
+    if not fits:
+        raise last_error
+    usable = [r for r in fits if r["converged"] and r["k"] >= 2
+              and np.isfinite(r["cost"])]
+    # Preserve the public failure diagnostics if no candidate qualifies.
+    best = min(usable or fits, key=lambda r: r["cost"])
+    best.update(objective=objective, init_source=source,
+                init_raw=best["alpha_init"] if raw is None else raw,
+                init_clipped=raw is not None and raw != best["alpha_init"],
+                n_starts=len(starts), n_valid_starts=len(usable),
+                alpha_spread=float(np.ptp([r["alpha"] for r in usable]))
+                if len(usable) >= 2 else np.nan)
+    return best
+
+
+class _UnresolvedCDF(ValueError):
+    pass
+
+
+def _fit_one(y, n, omit_top, device, alpha_init, objective):
+    """Optimize one start using the retained (M - omit_top) / N geometry."""
     scale = float(np.median(y))
     x = y / scale
     c = len(x) / n
@@ -219,14 +269,15 @@ def _fit_one(eigenvalues, matrix_shape, *, omit_top, backend, alpha_init):
     def evaluate(p):
         with np.errstate(over="ignore", under="ignore", invalid="ignore",
                          divide="ignore"):
-            return _evaluate(p, x, c, np)
+            return _evaluate(p, x, c, np, objective=objective)
 
     kwargs = {}
     if device is None:
         residual = lambda p: evaluate(p)[0]
         kwargs["diff_step"] = 3e-3
     else:
-        residual = DeviceResidual(_residual_jax, device, (x, c), lower, upper,
+        kernel = _residual_jax if objective == "joint" else _cdf_residual_jax
+        residual = DeviceResidual(kernel, device, (x, c), lower, upper,
                                   diff_step=3e-3)
         kwargs["jac"] = residual.jac
     opt = least_squares(residual, p0, bounds=(lower, upper), max_nfev=120,

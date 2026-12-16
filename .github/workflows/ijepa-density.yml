@@ -1,0 +1,37 @@
+name: I-JEPA Silverstein density sensitivity
+on:
+  push:
+    branches: ['experiment/ijepa-silverstein-density']
+    paths:
+      - 'experiments/ijepa_density/study.py'
+      - 'experiments/ijepa_density/spectrum.txt'
+      - '.github/workflows/ijepa-density.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  density:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MPLBACKEND: Agg
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install numerical dependencies
+        run: python -m pip install numpy==2.3.5 scipy==1.17.0 matplotlib==3.10.8
+      - name: Validate the matrix and run the independent Silverstein solver
+        run: python experiments/ijepa_density/study.py --out results
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ijepa-silverstein-density
+          path: results/
+          if-no-files-found: error

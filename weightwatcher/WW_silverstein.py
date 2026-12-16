@@ -141,7 +141,50 @@ def _residual_jax(p, x, c):
     return _evaluate(p, x, c, jnp, jax)[0]
 
 
-def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu"):
+DEFAULT_ALPHA_STARTS = (1.2, 1.5, 2.0, 2.4, 3.0, 4.0, 5.0, 6.0)
+
+
+def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
+                    alpha_init=None):
+    """Choose the lowest soft-L1 cost among converged, usable fits.
+
+    Pass a scalar for one start (2.4 reproduces the 0.9.1 initializer),
+    or a sequence for a custom sweep. The spread describes optimization
+    sensitivity, not statistical uncertainty.
+    """
+    starts = DEFAULT_ALPHA_STARTS if alpha_init is None else alpha_init
+    starts = np.atleast_1d(np.asarray(starts, dtype=float))
+    if (starts.ndim != 1 or not starts.size or not np.isfinite(starts).all()
+            or np.any(starts < 1.08) or np.any(starts > 6.5)):
+        raise ValueError("alpha_init requires finite starts in [1.08, 6.5]")
+    starts = np.unique(starts)
+    fits = []
+    last_error = None
+    for start in starts:
+        try:
+            row = _fit_one(eigenvalues, matrix_shape, omit_top=omit_top,
+                           backend=backend, alpha_init=float(start))
+        except (_UnresolvedCDF, FloatingPointError, OverflowError) as exc:
+            last_error = exc
+            continue
+        fits.append(row)
+    if not fits:
+        raise last_error
+    usable = [r for r in fits if r["converged"] and r["k"] >= 2
+              and np.isfinite(r["cost"])]
+    # Preserve the public failure diagnostics if no candidate qualifies.
+    best = min(usable or fits, key=lambda r: r["cost"])
+    best.update(n_starts=len(starts), n_valid_starts=len(usable),
+                alpha_spread=float(np.ptp([r["alpha"] for r in usable]))
+                if len(usable) >= 2 else np.nan)
+    return best
+
+
+class _UnresolvedCDF(ValueError):
+    pass
+
+
+def _fit_one(eigenvalues, matrix_shape, *, omit_top, backend, alpha_init):
     """Fit one complete, positive squared-singular-value spectrum.
 
     Alpha and onset describe H, not a direct fit to the empirical tail.
@@ -169,7 +212,7 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu"):
     c = len(x) / n
     lower = np.array([1.08, .001, np.log(max(x[0] * .1, 1e-10)), 0.])
     upper = np.array([6.5, .999, np.log(x[-1] * 2), np.log(20.)])
-    init = np.array([2.4, .25, np.log(x[:max(1, int(.75 * len(x)))].mean()),
+    init = np.array([alpha_init, .25, np.log(x[:max(1, int(.75 * len(x)))].mean()),
                      np.log(1.5)])
     p0 = np.clip(init, lower + 1e-6, upper - 1e-6)
 
@@ -190,7 +233,7 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu"):
                         ftol=5e-4, loss="soft_l1", **kwargs)
     r, cf, z, F, valid = evaluate(opt.x)
     if not valid:
-        raise ValueError("Silverstein forward CDF is unresolved")
+        raise _UnresolvedCDF("Silverstein forward CDF is unresolved")
     alpha, fraction, ls, lt = opt.x
     k = int(round(fraction * len(x)))
     pop_scale = float(scale * np.exp(ls))
@@ -199,7 +242,8 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu"):
     u = (np.arange(len(x)) + .5) / len(x)
     ks = max(np.max(np.arange(1, len(x) + 1) / len(x) - cf),
              np.max(cf - np.arange(len(x)) / len(x)))
-    return dict(alpha=float(alpha), population_alpha=float(alpha),
+    return dict(alpha_init=alpha_init, cost=float(opt.cost),
+                alpha=float(alpha), population_alpha=float(alpha),
                 alpha_at_bound=bool(alpha <= lower[0] + 1e-5 or
                                     alpha >= upper[0] - 1e-5),
                 population_scale=pop_scale, population_onset=pop_onset,

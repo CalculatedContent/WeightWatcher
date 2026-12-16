@@ -204,6 +204,52 @@ generalized Marchenko–Pastur/Silverstein Stieltjes equation, not a tail-only
 power-law regression. The default `pl_package="ww"` still uses the original
 WeightWatcher estimator.
 
+**Initialization.** The default Silverstein fit now runs one population solve.
+It starts from the Sharp MP (Slope-MP) exponent on the retained spectrum.
+If the slope estimate fails, the WW MLE supplies the starting value.
+This fallback only initializes the solver. A failed Silverstein fit still
+reports failure. The seed is an empirical exponent and the output is a
+population exponent. These two parameters can differ.
+
+| `silverstein_alpha_init` | Behavior |
+| --- | --- |
+| `None` or `"auto"` | Slope-MP, with MLE as the fallback seed |
+| `"sharp_mp"` or `"slope_mp"` | Require a valid Slope-MP seed |
+| `"mle"` or `"ww"` | Require a WW MLE seed using the standard eigenvalue cutoff |
+| `2.4` | Original 0.9.1 initialization. Other scalars in [1.08, 6.5] are allowed |
+| `"multistart"` | Try 1.2, 1.5, 2.0, 2.4, 3.0, 4.0, 5.0 and 6.0 |
+| A numeric sequence | Try each distinct value and keep the lowest valid soft-L1 cost |
+
+The output reports `silverstein_init_source`, `silverstein_init_raw`,
+`silverstein_init_clipped` and `silverstein_alpha_init` (selected start after
+applying the solver bounds). Multistart reports `silverstein_cost`,
+`silverstein_n_starts`, `silverstein_n_valid_starts` and
+`silverstein_alpha_spread` (maximum minus minimum fitted exponent among
+usable starts, NaN for fewer than two). The spread measures sensitivity
+to initialization. Single-start fits do not estimate that sensitivity.
+
+**Objective.** The default `silverstein_objective="joint"` keeps the 0.9.1
+CDF and log-spacing residuals. The experimental `"cdf"` option fits the CDF alone.
+For a retained aspect ratio of at least 0.1, this option reuses duplicate
+grid points to sample the bulk on a log grid anchored to the smallest
+population atom. This keeps the grid length fixed as alpha changes.
+Smaller aspect ratios retain the local grid around each atom.
+When predicted probabilities are nearly flat,
+the log-spacing floor can dominate the loss. Use the same objective when
+comparing solver costs. Compare full-spectrum KS or CDF RMSE across
+objectives. Good CDF agreement alone cannot establish a unique population
+exponent. The low-level `fit_silverstein` keywords are `alpha_init` and
+`objective`.
+
+~~~python
+# One Silverstein solve with a Slope-MP seed and the CDF-only residual
+details = watcher.analyze(pl_package="silverstein", silverstein_alpha_init="sharp_mp",
+                          silverstein_objective="cdf", plot=False)
+# Reproduce 0.9.1
+legacy = watcher.analyze(pl_package="silverstein", silverstein_alpha_init=2.4,
+                         silverstein_objective="joint", plot=False)
+~~~
+
 Use the opt-in population-covariance estimator:
 
 ~~~python
@@ -222,7 +268,7 @@ and speedups still require hardware-specific validation.
 
 The Silverstein equation maps a population covariance distribution (a point
 mass plus a 40-midpoint-quantile Pareto component) to the empirical sample
-covariance spectrum. The fit uses the full CDF and local probability masses,
+covariance spectrum. The default objective uses the full CDF and local probability masses,
 without an alpha=2 or ERG target. Alpha is a **population exponent**, not an
 independent estimate of the empirical spectral-tail exponent. The finite
 population grid approximates the unbounded model, not a fitted truncated

@@ -14,7 +14,7 @@ from scipy.optimize import least_squares
 from .WW_fit_backends import DeviceResidual, resolve_backend
 
 
-def _forward(tau, w, c, xp, jax=None):
+def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False):
     """Real boundary parameterization of the Silverstein equation.
 
     Solve c E[tau**2/|u-tau|**2]=1 for Im(u)>=0. Evaluate the imaginary
@@ -30,10 +30,18 @@ def _forward(tau, w, c, xp, jax=None):
     # the added knots coincide with the historical grid's existing atoms.
     offsets = xp.asarray([-1., -.75, -.5, -.25, .25, .5, .75, 1.], dtype=tau.dtype)
     local = xp.where(c < .1, 1 + xp.sqrt(c) * offsets, xp.ones_like(offsets))
+    extra = (tau[:, None] * local).reshape(-1)
+    if refine_bulk:
+        # For c >= .1, the eight local points per atom all coincide with
+        # the atom itself. Reuse those slots on a log grid tied to the
+        # bulk scale. Its resolution is independent of the largest atom,
+        # which moves by many orders of magnitude as alpha varies.
+        dense = xp.min(tau) * xp.exp(xp.linspace(-3.5, 4., extra.size, dtype=tau.dtype))
+        extra = xp.where(c < .1, extra, dense)
     a = xp.sort(xp.concatenate((
         xp.exp(xp.linspace(xp.log(low), xp.log(high), 110)),
         (tau[:, None] * xp.asarray([.96, 1., 1.04], dtype=tau.dtype)).reshape(-1),
-        (tau[:, None] * local).reshape(-1))))
+        extra)))
     d = a[:, None] - tau[None, :]
     # Scale by tau before squaring; the population can span many decades.
     dn = d / tau[None, :]
@@ -122,15 +130,17 @@ def _population(p, xp):
     return tau, w
 
 
-def _evaluate(p, x, c, xp, jax=None):
+def _evaluate(p, x, c, xp, jax=None, *, objective="joint"):
     tau, w = _population(p, xp)
-    z, F, valid = _forward(tau, w, c, xp, jax)
+    z, F, valid = _forward(tau, w, c, xp, jax, refine_bulk=(objective == "cdf"))
     cf = xp.interp(x, z, F, left=0., right=1.)
     n = x.shape[0]
     u = (xp.arange(n, dtype=x.dtype) + .5) / n
-    win = min(12, max(3, n // 8))
-    residual = xp.concatenate((4 * (cf - u), .25 * xp.log(
-        xp.maximum(cf[win:] - cf[:-win], 1e-9) / (win / n))))
+    residual = 4 * (cf - u)
+    if objective == "joint":
+        win = min(12, max(3, n // 8))
+        residual = xp.concatenate((residual, .25 * xp.log(
+            xp.maximum(cf[win:] - cf[:-win], 1e-9) / (win / n))))
     valid = valid & xp.all(xp.isfinite(residual))
     return xp.where(valid, residual, xp.full_like(residual, 8.)), cf, z, F, valid
 
@@ -141,12 +151,57 @@ def _residual_jax(p, x, c):
     return _evaluate(p, x, c, jnp, jax)[0]
 
 
-def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu"):
-    """Fit one complete, positive squared-singular-value spectrum.
+def _cdf_residual_jax(p, x, c):
+    import jax
+    import jax.numpy as jnp
+    return _evaluate(p, x, c, jnp, jax, objective="cdf")[0]
 
-    Alpha and onset describe H, not a direct fit to the empirical tail.
-    A trimmed fit uses the historical effective (M-omit_top)/N geometry.
+
+DEFAULT_ALPHA_STARTS = (1.2, 1.5, 2.0, 2.4, 3.0, 4.0, 5.0, 6.0)
+
+
+def _data_start(method, y, n, backend):
+    """Use one tail estimate as a starting exponent, never as the final fit."""
+    from .WW_sharp_mp import fit_sharp_mp
+    from .WW_powerlaw import WWFit
+    from .constants import EVALS_THRESH
+
+    if method in ("auto", "sharp_mp", "slope_mp"):
+        try:
+            mp = fit_sharp_mp(y, (len(y), n), backend=backend)
+            if (mp["converged"] and np.isfinite(mp["tail_ks"])
+                    and np.isfinite(mp["alpha"]) and mp["alpha"] > 1):
+                return "sharp_mp", float(mp["alpha"])
+        except (ValueError, FloatingPointError, OverflowError):
+            if method != "auto":
+                raise
+        if method != "auto":
+            raise ValueError("Slope-MP did not provide a usable Silverstein start")
+    elif method not in ("mle", "ww"):
+        raise ValueError("Unknown Silverstein alpha_init: " + method)
+
+    # Match the standard WeightWatcher MLE cutoff on the retained spectrum.
+    data = y[y > EVALS_THRESH]
+    if len(data) < 8 or data[0] == data[-1]:
+        raise ValueError("Insufficient resolved eigenvalues for an MLE start")
+    alpha = float(WWFit(data).alpha)
+    if not np.isfinite(alpha) or alpha <= 1:
+        raise ValueError("Invalid MLE estimate for Silverstein initialization")
+    return "mle", alpha
+
+
+def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
+                    alpha_init=None, objective="joint"):
+    """Fit one positive spectrum with a data-driven or explicit alpha start.
+
+    None or "auto" tries Slope-MP, then WW MLE if the seed fails. Pass
+    "sharp_mp" or "mle" for a strict seed, 2.4 for the release 0.9.1 start,
+    or "multistart" or a sequence to minimize cost over several starts.
+    The joint objective uses the CDF and log spacings. Set objective="cdf"
+    to fit just the CDF with the same solver and population family.
     """
+    if objective not in ("joint", "cdf"):
+        raise ValueError("Silverstein objective must be 'joint' or 'cdf'")
     device = resolve_backend(backend)
     try:
         m, n = sorted(operator.index(d) for d in matrix_shape)
@@ -164,33 +219,80 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu"):
     if len(y) < 20 or y[-1] <= 0 or np.any(y <= y[-1] * 1e-12):
         raise ValueError("Silverstein requires at least 20 positive, resolved modes; "
                          "rank-deficient spectra are not supported")
+    method = "auto" if alpha_init is None else alpha_init
+    if isinstance(method, str) and method != "multistart":
+        source, raw = _data_start(method, y, n, backend)
+        starts = np.array([np.clip(raw, 1.08, 6.5)])
+    else:
+        source = "explicit"
+        if isinstance(method, str):
+            method = DEFAULT_ALPHA_STARTS
+        starts = np.atleast_1d(np.asarray(method, dtype=float))
+        if (starts.ndim != 1 or not starts.size or not np.isfinite(starts).all()
+                or np.any(starts < 1.08) or np.any(starts > 6.5)):
+            raise ValueError("alpha_init requires finite starts in [1.08, 6.5]")
+        starts = np.unique(starts)
+        if len(starts) > 1:
+            source = "multistart"
+        raw = None
+    fits = []
+    last_error = None
+    for start in starts:
+        try:
+            row = _fit_one(y, n, omit_top, device, float(start), objective)
+        except (_UnresolvedCDF, FloatingPointError, OverflowError) as exc:
+            last_error = exc
+            continue
+        fits.append(row)
+    if not fits:
+        raise last_error
+    usable = [r for r in fits if r["converged"] and r["k"] >= 2
+              and np.isfinite(r["cost"])]
+    # Preserve the public failure diagnostics if no candidate qualifies.
+    best = min(usable or fits, key=lambda r: r["cost"])
+    best.update(objective=objective, init_source=source,
+                init_raw=best["alpha_init"] if raw is None else raw,
+                init_clipped=raw is not None and raw != best["alpha_init"],
+                n_starts=len(starts), n_valid_starts=len(usable),
+                alpha_spread=float(np.ptp([r["alpha"] for r in usable]))
+                if len(usable) >= 2 else np.nan)
+    return best
+
+
+class _UnresolvedCDF(ValueError):
+    pass
+
+
+def _fit_one(y, n, omit_top, device, alpha_init, objective):
+    """Optimize one start using the retained (M - omit_top) / N geometry."""
     scale = float(np.median(y))
     x = y / scale
     c = len(x) / n
     lower = np.array([1.08, .001, np.log(max(x[0] * .1, 1e-10)), 0.])
     upper = np.array([6.5, .999, np.log(x[-1] * 2), np.log(20.)])
-    init = np.array([2.4, .25, np.log(x[:max(1, int(.75 * len(x)))].mean()),
+    init = np.array([alpha_init, .25, np.log(x[:max(1, int(.75 * len(x)))].mean()),
                      np.log(1.5)])
     p0 = np.clip(init, lower + 1e-6, upper - 1e-6)
 
     def evaluate(p):
         with np.errstate(over="ignore", under="ignore", invalid="ignore",
                          divide="ignore"):
-            return _evaluate(p, x, c, np)
+            return _evaluate(p, x, c, np, objective=objective)
 
     kwargs = {}
     if device is None:
         residual = lambda p: evaluate(p)[0]
         kwargs["diff_step"] = 3e-3
     else:
-        residual = DeviceResidual(_residual_jax, device, (x, c), lower, upper,
+        kernel = _residual_jax if objective == "joint" else _cdf_residual_jax
+        residual = DeviceResidual(kernel, device, (x, c), lower, upper,
                                   diff_step=3e-3)
         kwargs["jac"] = residual.jac
     opt = least_squares(residual, p0, bounds=(lower, upper), max_nfev=120,
                         ftol=5e-4, loss="soft_l1", **kwargs)
     r, cf, z, F, valid = evaluate(opt.x)
     if not valid:
-        raise ValueError("Silverstein forward CDF is unresolved")
+        raise _UnresolvedCDF("Silverstein forward CDF is unresolved")
     alpha, fraction, ls, lt = opt.x
     k = int(round(fraction * len(x)))
     pop_scale = float(scale * np.exp(ls))
@@ -199,7 +301,8 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu"):
     u = (np.arange(len(x)) + .5) / len(x)
     ks = max(np.max(np.arange(1, len(x) + 1) / len(x) - cf),
              np.max(cf - np.arange(len(x)) / len(x)))
-    return dict(alpha=float(alpha), population_alpha=float(alpha),
+    return dict(alpha_init=alpha_init, cost=float(opt.cost),
+                alpha=float(alpha), population_alpha=float(alpha),
                 alpha_at_bound=bool(alpha <= lower[0] + 1e-5 or
                                     alpha >= upper[0] - 1e-5),
                 population_scale=pop_scale, population_onset=pop_onset,

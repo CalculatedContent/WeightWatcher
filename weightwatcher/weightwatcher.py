@@ -3283,6 +3283,9 @@ class WeightWatcher:
             shape = np.shape(mats[0]) if isinstance(mats, list) and len(mats) == 1 else ()
             details_key = ('silverstein_details' if pl_package == SILVERSTEIN_POWERLAW_PACKAGE
                            else 'sharp_mp_details')
+            if pl_package == SILVERSTEIN_POWERLAW_PACKAGE:
+                fit_options['silverstein_alpha_init'] = params.get('silverstein_alpha_init')
+                fit_options['silverstein_objective'] = params.get('silverstein_objective', 'joint')
             fit_options.update(matrix_shape=shape, pl_backend=params.get(PL_BACKEND, 'cpu'),
                                **{details_key: sharp_mp_details})
 
@@ -3499,7 +3502,9 @@ class WeightWatcher:
                 include_moe_experts=False,
                 vector_entropy_thresholds=None,
                 traps=False,
-                pl_backend='cpu'
+                pl_backend='cpu',
+                silverstein_alpha_init=None,
+                silverstein_objective='joint'
                 ):
         """
         Analyze the weight matrices of a model.
@@ -3640,6 +3645,10 @@ class WeightWatcher:
            Both joint fits report old and new ERG gaps when enabled.
            The default MLE and the PyPI powerlaw backend are unchanged.
 
+        silverstein_alpha_init: None/'auto' (Slope-MP then MLE on seed failure),
+            'sharp_mp', 'mle', 'multistart', scalar or sequence of alpha starts
+            Use 2.4 with 'joint' to reproduce the single-start fit in 0.9.1.
+        silverstein_objective: 'joint' (CDF plus log spacings) or 'cdf' (CDF only)
         pl_backend: 'cpu' (default) | 'gpu' | 'tpu' | 'auto' | 'jax_cpu'
            Fit objective/Jacobian device for the two joint estimators, independent
            of svd_method. JAX is optional; explicit devices never silently fall back.
@@ -3728,6 +3737,8 @@ class WeightWatcher:
         
         params[PL_PACKAGE] = pl_package
         params[PL_BACKEND] = pl_backend
+        params['silverstein_alpha_init'] = silverstein_alpha_init
+        params['silverstein_objective'] = silverstein_objective
         params[XMAX] = xmax
         
         params[PEFT] = peft
@@ -5361,7 +5372,8 @@ class WeightWatcher:
                 0, -1, SUCCESS, warning)
 
     def _fit_silverstein_powerlaw(self, evals, matrix_shape, xmax, plot, layer_name,
-                                  plot_id, savedir, savefig, details, backend='cpu'):
+                                  plot_id, savedir, savefig, details, backend='cpu', alpha_init=None,
+                                  objective='joint'):
         """Adapt the correlated population fit without relabeling its onset."""
         from .WW_silverstein import fit_silverstein
 
@@ -5369,6 +5381,12 @@ class WeightWatcher:
             details = {}
         details.update({
             'silverstein_converged': False, 'silverstein_error': '',
+            'silverstein_objective': objective,
+            'silverstein_init_source': '', 'silverstein_init_raw': np.nan,
+            'silverstein_init_clipped': False,
+            'silverstein_alpha_init': np.nan, 'silverstein_cost': np.nan,
+            'silverstein_n_starts': 0, 'silverstein_n_valid_starts': 0,
+            'silverstein_alpha_spread': np.nan,
             'silverstein_population_alpha': np.nan,
             'silverstein_alpha_at_bound': False,
             'silverstein_population_scale': np.nan,
@@ -5390,13 +5408,16 @@ class WeightWatcher:
         details['silverstein_omitted_top'] = omit
         failed = (-1, -1, -1, -1, -1, np.nan, -1, 0, -1, FAILED, '')
         try:
-            row = fit_silverstein(evals, matrix_shape, omit_top=omit, backend=backend)
+            row = fit_silverstein(evals, matrix_shape, omit_top=omit, backend=backend,
+                                  alpha_init=alpha_init, objective=objective)
         except (ValueError, FloatingPointError, OverflowError) as exc:
             details['silverstein_error'] = str(exc)
             logger.warning('Silverstein fit failed: %s', exc)
             return failed
 
-        for key in ('converged', 'population_alpha', 'alpha_at_bound',
+        for key in ('init_source', 'init_raw', 'init_clipped',
+                    'alpha_init', 'cost', 'n_starts', 'n_valid_starts', 'alpha_spread',
+                    'converged', 'population_alpha', 'alpha_at_bound',
                     'population_scale', 'population_onset', 'population_fraction',
                     'empirical_cutoff', 'q', 'cdf_ks', 'cdf_rmse', 'score'):
             details['silverstein_' + key] = row[key]
@@ -5433,7 +5454,8 @@ class WeightWatcher:
                      fix_fingers=False, finger_thresh=DEFAULT_FINGER_THRESH, xmin_max=None, max_fingers=DEFAULT_MAX_FINGERS, \
                      fit_type=POWER_LAW, pl_package=WW_POWERLAW_PACKAGE,
                      matrix_shape=None, sharp_mp_details=None,
-                     silverstein_details=None, pl_backend='cpu'):
+                     silverstein_details=None, pl_backend='cpu', silverstein_alpha_init=None,
+                     silverstein_objective='joint'):
         """Fit eigenvalues to powerlaw or truncated_power_law
         
             if xmin is 
@@ -5456,7 +5478,8 @@ class WeightWatcher:
                 raise ValueError('Joint fits require automatic onset, no finger clipping or sampling')
             if pl_package == SILVERSTEIN_POWERLAW_PACKAGE:
                 return self._fit_silverstein_powerlaw(evals, matrix_shape, xmax, plot,
-                    layer_name, plot_id, savedir, savefig, silverstein_details, backend=pl_backend)
+                    layer_name, plot_id, savedir, savefig, silverstein_details, backend=pl_backend,
+                    alpha_init=silverstein_alpha_init, objective=silverstein_objective)
             return self._fit_sharp_mp_powerlaw(evals, matrix_shape, xmax, plot,
                                               layer_name, plot_id, savedir, savefig,
                                               sharp_mp_details, backend=pl_backend)

@@ -229,8 +229,12 @@ usable starts, NaN for fewer than two). The spread measures sensitivity
 to initialization. Single-start fits do not estimate that sensitivity.
 
 **Objective.** The default `silverstein_objective="joint"` keeps the 0.9.1
-CDF and log-spacing residuals. The experimental `"cdf"` option drops only
-the log-spacing residuals. When predicted probabilities are nearly flat,
+CDF and log-spacing residuals. The experimental `"cdf"` option fits the CDF alone.
+For a retained aspect ratio of at least 0.1, this option reuses duplicate
+grid points to sample the bulk on a log grid anchored to the smallest
+population atom. This keeps the grid length fixed as alpha changes.
+Smaller aspect ratios retain the local grid around each atom.
+When predicted probabilities are nearly flat,
 the log-spacing floor can dominate the loss. Use the same objective when
 comparing solver costs. Compare full-spectrum KS or CDF RMSE across
 objectives. Good CDF agreement alone cannot establish a unique population

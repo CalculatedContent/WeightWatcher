@@ -14,7 +14,7 @@ from scipy.optimize import least_squares
 from .WW_fit_backends import DeviceResidual, resolve_backend
 
 
-def _forward(tau, w, c, xp, jax=None):
+def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False):
     """Real boundary parameterization of the Silverstein equation.
 
     Solve c E[tau**2/|u-tau|**2]=1 for Im(u)>=0. Evaluate the imaginary
@@ -30,10 +30,18 @@ def _forward(tau, w, c, xp, jax=None):
     # the added knots coincide with the historical grid's existing atoms.
     offsets = xp.asarray([-1., -.75, -.5, -.25, .25, .5, .75, 1.], dtype=tau.dtype)
     local = xp.where(c < .1, 1 + xp.sqrt(c) * offsets, xp.ones_like(offsets))
+    extra = (tau[:, None] * local).reshape(-1)
+    if refine_bulk:
+        # For c >= .1, the eight local points per atom all coincide with
+        # the atom itself. Reuse those slots on a log grid tied to the
+        # bulk scale. Its resolution is independent of the largest atom,
+        # which moves by many orders of magnitude as alpha varies.
+        dense = xp.min(tau) * xp.exp(xp.linspace(-3.5, 4., extra.size, dtype=tau.dtype))
+        extra = xp.where(c < .1, extra, dense)
     a = xp.sort(xp.concatenate((
         xp.exp(xp.linspace(xp.log(low), xp.log(high), 110)),
         (tau[:, None] * xp.asarray([.96, 1., 1.04], dtype=tau.dtype)).reshape(-1),
-        (tau[:, None] * local).reshape(-1))))
+        extra)))
     d = a[:, None] - tau[None, :]
     # Scale by tau before squaring; the population can span many decades.
     dn = d / tau[None, :]
@@ -124,7 +132,7 @@ def _population(p, xp):
 
 def _evaluate(p, x, c, xp, jax=None, *, objective="joint"):
     tau, w = _population(p, xp)
-    z, F, valid = _forward(tau, w, c, xp, jax)
+    z, F, valid = _forward(tau, w, c, xp, jax, refine_bulk=(objective == "cdf"))
     cf = xp.interp(x, z, F, left=0., right=1.)
     n = x.shape[0]
     u = (xp.arange(n, dtype=x.dtype) + .5) / n

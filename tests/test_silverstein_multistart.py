@@ -102,9 +102,41 @@ def test_cdf_only_fit(backend):
     fixed = fit_silverstein(x, (128, 256), alpha_init=2.4, objective="cdf", backend=backend)
     r = fit_silverstein(x, (128, 256), objective="cdf", backend=backend)
     assert r["init_source"] == "sharp_mp"
-    assert abs(r["alpha"] - 2.) < abs(fixed["alpha"] - 2.)
+    # At this resolution both starts should recover the known exponent.
+    # A strict ordering between their tiny errors depends on backend precision.
+    assert fixed["converged"] and fixed["cdf_ks"] < .03
+    assert fixed["alpha"] == pytest.approx(2., abs=.01)
+    assert abs(r["alpha"] - fixed["alpha"]) < .005
     assert r["converged"]
     assert r["fit_backend"] == backend
     assert r["cdf_ks"] < .03
-    assert r["alpha"] == pytest.approx(2., abs=.15)
+    assert r["alpha"] == pytest.approx(2., abs=.01)
     assert r["score"] == pytest.approx(4 * r["cdf_rmse"])
+
+
+@pytest.mark.parametrize("aspect", [.25, .5, 1.])
+def test_cdf_grid_resolves_mp_bulk_at_fixed_size(aspect):
+    """Repeated unit atoms must yield the analytic MP curve."""
+    from weightwatcher.WW_silverstein import _forward
+    from weightwatcher.WW_sharp_mp import mp_table
+    x, ref = mp_table(aspect)
+    atoms = np.ones(41)
+    weights = atoms / len(atoms)
+    old, old_cdf, ok = _forward(atoms, weights, aspect, np)
+    new, new_cdf, valid = _forward(atoms, weights, aspect, np, refine_bulk=True)
+    assert ok and valid and len(new) == len(old)
+    assert np.all(np.diff(new_cdf) >= 0)
+    old_error = np.max(np.abs(np.interp(x, old, old_cdf) - ref))
+    new_error = np.max(np.abs(np.interp(x, new, new_cdf) - ref))
+    assert new_error < .001
+    assert new_error < old_error / 4
+
+
+def test_refinement_preserves_small_aspect_grid():
+    from weightwatcher.WW_silverstein import _forward
+    tau = np.array([1., 3., 5.])
+    w = np.array([.75, .15, .1])
+    old = _forward(tau, w, .01, np)
+    new = _forward(tau, w, .01, np, refine_bulk=True)
+    for a, b in zip(old, new):
+        np.testing.assert_array_equal(a, b)

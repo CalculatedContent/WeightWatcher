@@ -69,7 +69,7 @@ def aspect(policy,original_m,n,positive_m,pi,qfit):
     if policy=="two_sided": return r/max(n-original_m+r,r)
     return qfit
 
-def _fit(lam,shape,config,trim=False,device=None):
+def _fit(lam,shape,config,trim=False,device=None,*, extra_loss=None, warm_start=None):
     family,geo,scale,obj=config
     m,n=sorted(shape)
     order=np.argsort(lam)[::-1]
@@ -146,7 +146,17 @@ def _fit(lam,shape,config,trim=False,device=None):
         if obj=="survival_slope":base.append(.15*(logS[upper]-logsu[upper]))
         residual=np.concatenate(base)
         return residual,(mu,q,a,t,pi,extra,mc,md,tc,td,c,logS)
-    def residual(p):return evaluate(p)[0]
+    def residual(p):
+        r, parts = evaluate(p)
+        if extra_loss is None:
+            return r
+        # Match the mean robust score reported below. The appended residual
+        # contributes exactly extra_loss under SciPy soft_l1 with f_scale=.5.
+        h = len(r) * extra_loss(x, parts) / (2 * .5**2)
+        return np.r_[r, .5 * np.sqrt(h * (2. + h))]
+
+    if extra_loss is not None and device is not None:
+        raise ValueError("Additional Sharp MP losses currently require CPU")
     solver_options = {}
     solver_residual = residual
     if device is not None:
@@ -167,6 +177,8 @@ def _fit(lam,shape,config,trim=False,device=None):
             p1[j]=np.log(np.quantile(x,.5));p1[j+1]=.4
             ps.append(np.clip(p1,np.array(low)+1e-9,np.array(high)-1e-9))
         best=None
+        if warm_start is not None:
+            ps.append(np.clip(warm_start,np.array(low)+1e-9,np.array(high)-1e-9))
         for p0 in ps:
             r=least_squares(solver_residual,p0,bounds=(low,high),loss="soft_l1",f_scale=.5,max_nfev=65,ftol=2e-5, **solver_options)
             if best is None or r.cost<best.cost:best=r

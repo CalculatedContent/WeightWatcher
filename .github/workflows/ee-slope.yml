@@ -1,0 +1,92 @@
+name: EE-Slope-MP paired benchmark
+on:
+  push:
+    branches: ['experiment/entropy-enhanced-slope-mp']
+    paths:
+      - '.github/workflows/ee-slope.yml'
+      - 'weightwatcher/WW_entropy_mp.py'
+      - 'weightwatcher/WW_sharp_mp.py'
+      - 'experiments/ee_slope/*.py'
+      - 'tests/test_ee_slope.py'
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OPENBLAS_NUM_THREADS: '1'
+  OMP_NUM_THREADS: '1'
+  MKL_NUM_THREADS: '1'
+  MPLBACKEND: Agg
+jobs:
+  fit:
+    name: ${{ matrix.panel }} ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {panel: ijepa, parts: 4, shard: 0}
+          - {panel: ijepa, parts: 4, shard: 1}
+          - {panel: ijepa, parts: 4, shard: 2}
+          - {panel: ijepa, parts: 4, shard: 3}
+          - {panel: shakespeare_all, parts: 4, shard: 0}
+          - {panel: shakespeare_all, parts: 4, shard: 1}
+          - {panel: shakespeare_all, parts: 4, shard: 2}
+          - {panel: shakespeare_all, parts: 4, shard: 3}
+          - {panel: modern29m, parts: 1, shard: 0}
+          - {panel: setol, parts: 1, shard: 0}
+          - {panel: fashion, parts: 1, shard: 0}
+          - {panel: vgg11, parts: 1, shard: 0}
+          - {panel: vgg16, parts: 1, shard: 0}
+          - {panel: synthetic, parts: 1, shard: 0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: 082e3e75f4601126bfbdec7071f5d809c29b3aee
+          path: benchdata
+          sparse-checkout: paired
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build from source
+        run: python -m pip install numpy==2.3.5 scipy==1.17.0 pandas==2.2.3 matplotlib==3.10.8 scikit-learn==1.8.0 powerlaw==2.0.0 pytest .
+      - name: Unit and identity checks
+        if: matrix.panel == 'synthetic'
+        run: python -m pytest -q tests/test_ee_slope.py
+      - name: Fit six conditions and check loss
+        run: python experiments/ee_slope/run.py ${{ matrix.panel }} --parts ${{ matrix.parts }} --shard ${{ matrix.shard }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fit-${{ matrix.panel }}-${{ matrix.shard }}
+          path: out/*.csv
+          if-no-files-found: error
+  summary:
+    needs: fit
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: fit-*
+          merge-multiple: true
+          path: out
+      - name: Check coverage and calculate paired changes
+        run: |
+          python -m pip install numpy==2.3.5 pandas==2.2.3
+          python experiments/ee_slope/summarize.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ee-paired-results
+          path: results/
+          if-no-files-found: error
+

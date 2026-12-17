@@ -115,7 +115,7 @@ def test_forward_against_independent_correlated_wishart_draws(seed, m, n):
 
 @pytest.mark.parametrize("case", [
     "empty", "too_short", "wrong_length", "two_dimensional", "zero",
-    "negative", "nan", "infinite", "rank_deficient", "below_resolution",
+    "negative", "nan", "infinite", "too_few_resolved",
     "omit_boolean", "omit_negative", "omit_too_many", "shape_float",
 ])
 def test_invalid_empirical_spectra_fail_without_any_mle_fallback(case):
@@ -137,10 +137,8 @@ def test_invalid_empirical_spectra_fail_without_any_mle_fallback(case):
         x[0] = np.nan
     elif case == "infinite":
         x[0] = np.inf
-    elif case == "rank_deficient":
-        x[0] = 0
-    elif case == "below_resolution":
-        x[0] = x[-1] * 1e-15
+    elif case == "too_few_resolved":
+        x[:21] = 0
     elif case == "omit_boolean":
         omit = True
     elif case == "omit_negative":

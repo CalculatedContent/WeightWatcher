@@ -324,8 +324,25 @@ closely with the observed spectrum.
   fraction times the retained dimension, rounded to an integer. Treat this
   as a candidate ECS rank. Validating retained modes requires a separate test.
 - `xmin` and `silverstein_empirical_cutoff` give the eigenvalue at that rank.
-- Silverstein requires one complete, positive, numerically resolved
-  spectrum with at least 20 retained modes. It reports `sigma` as NaN.
+- Silverstein takes a complete, finite, nonnegative spectrum. After any
+  leading-mode omission, it excludes eigenvalues at or below 1e-12 times
+  the remaining maximum before Slope-MP initialization, optimization and
+  scoring. At least 20 resolved modes must remain. It reports `sigma` as NaN.
+  This reduced-rank approximation uses the retained count divided by the
+  larger matrix dimension for q. KS and the population fraction refer to
+  that conditional spectrum. The original ESD stays intact.
+- In Silverstein output, `silverstein_original_rank` is the smaller matrix
+  dimension. `silverstein_fit_rank`, `silverstein_excluded_modes` and
+  `silverstein_resolution_cutoff` describe the fit sample. Excluded modes
+  count only the small eigenvalues, separately from `silverstein_omitted_top`.
+- `silverstein_rank_deficient` flags any unresolved mode in the original
+  spectrum. `silverstein_energy_effective_rank` is exp(−sum p log p) with
+  p equal to each eigenvalue divided by the full trace. For zero trace it
+  is zero. `silverstein_energy_rank99` counts leading modes carrying 99%
+  of that trace. `silverstein_rank_collapse` flags effective rank at or below
+  10% of the original dimension. This heuristic measures concentration at a
+  single checkpoint. It neither establishes rank loss during training nor
+  controls which modes enter the fit.
 
 With ERG enabled, both joint estimators report:
 

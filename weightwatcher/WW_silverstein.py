@@ -293,10 +293,40 @@ def _tail_score(window, aspect, row):
     return _conditional_ks(cf)
 
 
+def _rank_profile(eigenvalues, omit_top=0):
+    """Return the resolved fit sample and full-spectrum energy diagnostics."""
+    full = np.sort(np.asarray(eigenvalues, dtype=np.float64))
+    if (full.ndim != 1 or not full.size or not np.isfinite(full).all()
+            or full[0] < 0 or not 0 <= omit_top <= len(full) // 2):
+        raise ValueError("Invalid spectrum for rank diagnostics")
+    sample = full[:len(full) - omit_top]
+    cutoff = float(sample[-1] * 1e-12)
+    first = int(np.searchsorted(sample, cutoff, side="right"))
+    # Energy probabilities are squared singular values normalized by their sum.
+    # Keep small modes and omitted leading modes in this independent diagnostic.
+    if full[-1] > 0:
+        p = full[::-1] / full[-1]
+        p = p[p > 0]
+        p /= p.sum()
+        effective = float(np.exp(-np.dot(p, np.log(p))))
+        rank99 = int(np.searchsorted(np.cumsum(p), .99) + 1)
+    else:
+        effective, rank99 = 0., 0
+    return sample[first:], dict(
+        original_rank=len(full), fit_rank=len(sample) - first,
+        excluded_modes=first, resolution_cutoff=cutoff,
+        rank_deficient=bool(np.any(full <= full[-1] * 1e-12)),
+        energy_effective_rank=effective, energy_rank99=rank99,
+        rank_collapse=effective / len(full) <= .10)
+
+
 def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
                     init=None, objective="cdf", fix_alpha=False, onset_l2=0.):
     """Initialize a population fit from Slope-MP on the retained spectrum.
 
+    Filter modes at or below 1e-12 times the retained maximum before
+    initialization and fitting. Use resolved dimension / larger dimension
+    as the conditional aspect ratio. This is a reduced-rank approximation.
     The optional init mapping or JSON object overrides alpha, fraction, scale
     (in eigenvalue units) and onset_ratio. Supplying all four skips Slope-MP.
     Set local_search to false inside init to solve from just the center.
@@ -328,10 +358,9 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
             or not np.isfinite(full).all() or np.any(full < 0)
             or not 0 <= omit_top <= m // 2):
         raise ValueError("Invalid complete spectrum or leading-mode omission")
-    y = np.sort(full)[::-1][omit_top:][::-1]
-    if len(y) < 20 or y[-1] <= 0 or np.any(y <= y[-1] * 1e-12):
-        raise ValueError("Silverstein requires at least 20 positive, resolved modes; "
-                         "rank-deficient spectra are not supported")
+    y, rank = _rank_profile(full, omit_top)
+    if len(y) < 20:
+        raise ValueError("Silverstein requires at least 20 positive, resolved modes")
     source, raw = _seed(y, n, backend, overrides, fix_alpha)
     median = float(np.median(y))
     lower = (1.08, .001, max(y[0] * .1, median * 1e-10), 1.)
@@ -359,6 +388,7 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     diagnostics = dict(init_source=source, init_raw=raw[0], init_clipped=raw != center,
                        n_starts=len(starts), n_valid_starts=len(fits),
                        tail_count=len(window) - 1)
+    diagnostics.update(rank)
     diagnostics.update({key + "_center": value for key, value in zip(_SEED_KEYS, center)})
     if not fits:
         raise NoValidStarts(diagnostics)

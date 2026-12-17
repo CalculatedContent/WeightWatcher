@@ -5392,7 +5392,7 @@ class WeightWatcher:
                                   plot_id, savedir, savefig, details, backend='cpu', init=None,
                                   objective='cdf', fix_alpha=False, onset_l2=0.):
         """Adapt the correlated population fit without relabeling its onset."""
-        from .WW_silverstein import NoValidStarts, fit_silverstein
+        from .WW_silverstein import NoValidStarts, fit_silverstein, _rank_profile
 
         if details is None:
             details = {}
@@ -5432,6 +5432,9 @@ class WeightWatcher:
         details['silverstein_omitted_top'] = omit
         failed = (-1, -1, -1, -1, -1, np.nan, -1, 0, -1, FAILED, '')
         try:
+            # Keep rank diagnostics even if initialization or optimization fails.
+            sample, profile = _rank_profile(evals, omit)
+            details.update({'silverstein_' + key: value for key, value in profile.items()})
             row = fit_silverstein(evals, matrix_shape, omit_top=omit, backend=backend,
                                   init=init, objective=objective,
                                   fix_alpha=fix_alpha, onset_l2=onset_l2)
@@ -5456,8 +5459,8 @@ class WeightWatcher:
                        pl_backend_used=row['fit_backend'],
                        pl_fit_precision=row['fit_precision'])
         if plot:
-            x = np.sort(np.asarray(evals, dtype=float))[::-1][omit:][::-1]
-            plt.step(x, np.arange(1, len(x) + 1) / len(x), where='post', label='Empirical CDF')
+            x = sample
+            plt.step(x, np.arange(1, len(x) + 1) / len(x), where='post', label='Resolved empirical CDF')
             z, F = row['cdf_x'], row['cdf']
             mask = (z > 0) & (z >= x[0] * .5) & (z <= x[-1] * 2)
             plt.plot(z[mask], F[mask], label='Silverstein CDF')

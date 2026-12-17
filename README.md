@@ -23,7 +23,7 @@ It can be used to:
 - layer warning labels: over-trained; under-trained
 
 
-**WeightWatcher 0.9.2 (source)** · [Analysis options](#analysis-options-in-092) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [PR #407](https://github.com/CalculatedContent/WeightWatcher/pull/407)
+**WeightWatcher on `master`** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
 
 ## Quick Links
 
@@ -58,13 +58,13 @@ Install the latest published package from PyPI.
 python -m pip install weightwatcher
 ```
 
-To install **0.9.2 from source** (which may be newer than the PyPI release):
+The Silverstein examples below use the `silverstein_init` API from [PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408). To use these changes before the next PyPI release, install from `master`.
 
 ```sh
 git clone https://github.com/CalculatedContent/WeightWatcher.git
 cd WeightWatcher
 python -m pip install .
-python -c "import weightwatcher as ww; print(ww.__version__)"  # 0.9.2
+python -c "import weightwatcher as ww; print(ww.__version__)"
 ```
 
 If you already have a checkout, update it to the latest `master` before installing.
@@ -101,7 +101,9 @@ summary = watcher.get_summary(details)
       'stable_rank': 20.90}
 ```
 
-## Analysis options in 0.9.2
+<a id="analysis-options-in-092"></a>
+
+## Analysis options
 
 The default estimator is still `pl_package="ww"`, the WeightWatcher
 maximum likelihood fit. You can enable each diagnostic independently.
@@ -110,7 +112,7 @@ maximum likelihood fit. You can enable each diagnostic independently.
 | --- | --- | --- |
 | [Count correlation traps](#correlation-traps) | `analyze(traps=True)` | `num_traps`, `rand_distance`, `max_rand_eval` |
 | [Fit an effective MP bulk + Pareto tail](#sharp-mp) | `analyze(pl_package="sharp_mp")` | Empirical tail `alpha`, `xmin`, fit diagnostics |
-| [Fit a correlated covariance population](#silverstein-experimental) | `analyze(pl_package="silverstein")` | *Population* `alpha`, `silverstein_population_onset`, full-spectrum KS |
+| [Fit a correlated covariance population](#silverstein-experimental) | `analyze(pl_package="silverstein")` | *Population* `alpha`, `silverstein_alpha_spread`, conditional tail KS and full-spectrum KS |
 | [Measure the ERG gap](#erg-gap) | `analyze(ERG=True)` or `analyze(detX=True)` | `num_ERG_spikes` and signed `ERG_gap` |
 | [Compare left and right singular vectors](#paired-singular-vectors-and-entropy) | `analyze(vectors=True)` or `analyze_vectors()` | Layer summaries or one row per mode |
 | [Inspect an individual expert](#mixture-of-experts-checkpoints) | `include_moe_experts=True` in `describe()` and `analyze()` | Named, read-only expert projections |
@@ -203,8 +205,9 @@ standard WeightWatcher estimator remains `pl_package="ww"`.
 
 ~~~python
 details = watcher.analyze(pl_package="silverstein", ERG=True, plot=False)
-print(details[["alpha", "silverstein_alpha_center", "silverstein_alpha_init",
-               "silverstein_n_valid_starts", "silverstein_tail_ks", "D"]])
+print(details[["status", "alpha", "silverstein_alpha_center",
+               "silverstein_alpha_init", "silverstein_n_valid_starts",
+               "silverstein_alpha_spread", "silverstein_tail_ks", "D"]])
 ~~~
 
 #### How the fit starts
@@ -254,8 +257,17 @@ Pass a dictionary or an inline JSON object string to `silverstein_init` in
 `analyze` or `fit_powerlaw`. The low-level `fit_silverstein` accepts the
 same object as `init`. A partial override fills missing fields from
 Slope-MP. Providing all four skips Slope-MP. Set `local_search` to false
-to run just the center. With a JSON file, load the object with
-`json.load` before passing it in.
+to run just the center. This still lets the solver refine all four parameters.
+To read a JSON file, pass the parsed object to `analyze`.
+
+~~~python
+import json
+
+with open("silverstein.json", encoding="utf-8") as stream:
+    seed = json.load(stream)  # For example, {"fraction": 0.15}
+details = watcher.analyze(pl_package="silverstein", silverstein_init=seed,
+                          plot=False)
+~~~
 
 ~~~python
 # Supply a fraction and let Slope-MP estimate the other three values.
@@ -283,6 +295,12 @@ Check `status` and `silverstein_error`.
 - `silverstein_n_starts`, `silverstein_n_valid_starts` and
   `silverstein_alpha_spread` report the search size, valid count and range of
   fitted exponents. The range is undefined for fewer than two valid starts.
+
+A small `silverstein_tail_ks` means the selected fit closely matches the
+observed tail shape. If `silverstein_alpha_spread` is large, other starts
+led to different exponents. Treat the reported exponent and candidate ECS
+rank as sensitive to initialization. The spread measures sensitivity and
+does not give a confidence interval.
 
 **Optional fixed exponent.** `silverstein_fix_alpha=True` holds the
 initial exponent fixed and excludes it from the perturbations and Jacobian.
@@ -707,7 +725,9 @@ details = watcher.analyze(min_evals=50, max_evals=500)
 #### Choose a power-law fit
 
 Use the default `pl_package="ww"` for maximum likelihood estimation or
-[Sharp MP](#sharp-mp) for a joint bulk and tail fit. For a truncated
+[Sharp MP](#sharp-mp) for a joint bulk and tail fit. To estimate a population
+exponent, use [Silverstein](#silverstein-experimental) with
+`pl_package="silverstein"`. For a truncated
 power law, use `pl_package="powerlaw"` with `fit="TPL"` or `fit="E_TPL"`.
 These fits report both the exponent `alpha` and the cutoff parameter `Lambda`.
 

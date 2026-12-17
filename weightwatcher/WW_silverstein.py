@@ -157,11 +157,21 @@ def _cdf_residual_jax(p, x, c):
     return _evaluate(p, x, c, jnp, jax, objective="cdf")[0]
 
 
+def _fixed_residual_jax(q, x, c, alpha):
+    import jax.numpy as jnp
+    return _residual_jax(jnp.concatenate((alpha.reshape(1), q)), x, c)
+
+
+def _fixed_cdf_residual_jax(q, x, c, alpha):
+    import jax.numpy as jnp
+    return _cdf_residual_jax(jnp.concatenate((alpha.reshape(1), q)), x, c)
+
+
 DEFAULT_ALPHA_STARTS = (1.2, 1.5, 2.0, 2.4, 3.0, 4.0, 5.0, 6.0)
 
 
 def _data_start(method, y, n, backend):
-    """Use one tail estimate as a starting exponent, never as the final fit."""
+    """Estimate a starting or fixed exponent on the retained spectrum."""
     from .WW_sharp_mp import fit_sharp_mp
     from .WW_powerlaw import WWFit
     from .constants import EVALS_THRESH
@@ -191,7 +201,7 @@ def _data_start(method, y, n, backend):
 
 
 def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
-                    alpha_init=None, objective="joint"):
+                    alpha_init=None, objective="joint", fix_alpha=False, onset_l2=0.):
     """Fit one positive spectrum with a data-driven or explicit alpha start.
 
     None or "auto" tries Slope-MP, then WW MLE if the seed fails. Pass
@@ -199,9 +209,20 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     or "multistart" or a sequence to minimize cost over several starts.
     The joint objective uses the CDF and log spacings. Set objective="cdf"
     to fit just the CDF with the same solver and population family.
+
+    fix_alpha=True conditions the fit on one strict Slope-MP exponent
+    (or a supplied scalar). Only the three nuisance parameters are fitted.
+    onset_l2 adds len(y) * onset_l2 * log(onset / scale)**2 to the cost.
+    The regularizer is disabled by default.
     """
     if objective not in ("joint", "cdf"):
         raise ValueError("Silverstein objective must be 'joint' or 'cdf'")
+    if not isinstance(fix_alpha, (bool, np.bool_)):
+        raise ValueError("fix_alpha must be boolean")
+    if (isinstance(onset_l2, (bool, np.bool_))
+            or not isinstance(onset_l2, (int, float, np.integer, np.floating))
+            or not np.isfinite(onset_l2) or onset_l2 < 0):
+        raise ValueError("onset_l2 must be a finite nonnegative number")
     device = resolve_backend(backend)
     try:
         m, n = sorted(operator.index(d) for d in matrix_shape)
@@ -220,8 +241,16 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
         raise ValueError("Silverstein requires at least 20 positive, resolved modes; "
                          "rank-deficient spectra are not supported")
     method = "auto" if alpha_init is None else alpha_init
+    if fix_alpha:
+        if isinstance(method, str) and method in ("auto", "sharp_mp", "slope_mp"):
+            method = "sharp_mp"  # No MLE fallback when Slope-MP is the constraint.
+        elif (not isinstance(method, (int, float, np.integer, np.floating))
+              or isinstance(method, (bool, np.bool_))):
+            raise ValueError("fix_alpha requires Slope-MP or one numeric exponent")
     if isinstance(method, str) and method != "multistart":
         source, raw = _data_start(method, y, n, backend)
+        if fix_alpha and not 1.08 <= raw <= 6.5:
+            raise ValueError("Fixed Slope-MP alpha is outside Silverstein bounds")
         starts = np.array([np.clip(raw, 1.08, 6.5)])
     else:
         source = "explicit"
@@ -239,7 +268,8 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     last_error = None
     for start in starts:
         try:
-            row = _fit_one(y, n, omit_top, device, float(start), objective)
+            row = _fit_one(y, n, omit_top, device, float(start), objective,
+                           fix_alpha=fix_alpha, onset_l2=onset_l2)
         except (_UnresolvedCDF, FloatingPointError, OverflowError) as exc:
             last_error = exc
             continue
@@ -263,7 +293,16 @@ class _UnresolvedCDF(ValueError):
     pass
 
 
-def _fit_one(y, n, omit_top, device, alpha_init, objective):
+def _penalized_loss(z):
+    """SciPy soft_l1 on the data, exact quadratic loss on the final residual."""
+    t = 1. + z
+    rho = np.vstack((2 * (np.sqrt(t) - 1), t**(-.5), -.5 * t**(-1.5)))
+    rho[:, -1] = (z[-1], 1., 0.)
+    return rho
+
+
+def _fit_one(y, n, omit_top, device, alpha_init, objective, *,
+             fix_alpha=False, onset_l2=0.):
     """Optimize one start using the retained (M - omit_top) / N geometry."""
     scale = float(np.median(y))
     x = y / scale
@@ -279,21 +318,53 @@ def _fit_one(y, n, omit_top, device, alpha_init, objective):
                          divide="ignore"):
             return _evaluate(p, x, c, np, objective=objective)
 
+    # Eliminate the alpha coordinate. Equal bounds and tiny intervals still
+    # leave a spurious variable or cause scipy.optimize to reject the fit.
+    start = int(fix_alpha)
+    penalty_scale = np.sqrt(2. * len(x) * onset_l2)
+
+    def full(q):
+        return np.r_[alpha_init, q] if fix_alpha else q
+
     kwargs = {}
     if device is None:
-        residual = lambda p: evaluate(p)[0]
+        def values(q):
+            return evaluate(full(q))[0]
         kwargs["diff_step"] = 3e-3
     else:
-        kernel = _residual_jax if objective == "joint" else _cdf_residual_jax
-        residual = DeviceResidual(kernel, device, (x, c), lower, upper,
-                                  diff_step=3e-3)
-        kwargs["jac"] = residual.jac
-    opt = least_squares(residual, p0, bounds=(lower, upper), max_nfev=120,
-                        ftol=5e-4, loss="soft_l1", **kwargs)
-    r, cf, z, F, valid = evaluate(opt.x)
+        if fix_alpha:
+            # Keep the exponent out of device finite differences as well.
+            kernel = _fixed_residual_jax if objective == "joint" else _fixed_cdf_residual_jax
+            args = (x, c, alpha_init)
+        else:
+            kernel = _residual_jax if objective == "joint" else _cdf_residual_jax
+            args = (x, c)
+        values = DeviceResidual(kernel, device, args, lower[start:], upper[start:],
+                                diff_step=3e-3)
+
+        def jac(q):
+            j = values.jac(q)
+            if onset_l2:
+                extra = np.zeros(len(q))
+                extra[-1] = penalty_scale
+                j = np.vstack((j, extra))
+            return j
+
+        kwargs["jac"] = jac
+
+    def residual(q):
+        data = values(q)
+        return np.r_[data, penalty_scale * q[-1]] if onset_l2 else data
+
+    opt = least_squares(residual, p0[start:], bounds=(lower[start:], upper[start:]),
+                        max_nfev=120, ftol=5e-4,
+                        loss=_penalized_loss if onset_l2 else "soft_l1", **kwargs)
+    solution = full(opt.x)
+    r, cf, z, F, valid = evaluate(solution)
     if not valid:
         raise _UnresolvedCDF("Silverstein forward CDF is unresolved")
-    alpha, fraction, ls, lt = opt.x
+    alpha, fraction, ls, lt = solution
+    penalty = float(len(x) * onset_l2 * lt**2)
     k = int(round(fraction * len(x)))
     pop_scale = float(scale * np.exp(ls))
     pop_onset = float(pop_scale * np.exp(lt))
@@ -302,6 +373,8 @@ def _fit_one(y, n, omit_top, device, alpha_init, objective):
     ks = max(np.max(np.arange(1, len(x) + 1) / len(x) - cf),
              np.max(cf - np.arange(len(x)) / len(x)))
     return dict(alpha_init=alpha_init, cost=float(opt.cost),
+                alpha_fixed=bool(fix_alpha), onset_l2=float(onset_l2),
+                penalty_cost=penalty, data_cost=float(opt.cost) - penalty,
                 alpha=float(alpha), population_alpha=float(alpha),
                 alpha_at_bound=bool(alpha <= lower[0] + 1e-5 or
                                     alpha >= upper[0] - 1e-5),

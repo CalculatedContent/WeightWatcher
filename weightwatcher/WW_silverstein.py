@@ -6,7 +6,10 @@ Pareto population tail. The forward map is the Silverstein companion
 Stieltjes equation, integrated via its log potential. No alpha=2 or ERG
 target is used. The population rank is only a proxy for an empirical ECS.
 """
+import json
 import operator
+from collections.abc import Mapping
+from numbers import Real
 
 import numpy as np
 from scipy.optimize import least_squares
@@ -14,7 +17,7 @@ from scipy.optimize import least_squares
 from .WW_fit_backends import DeviceResidual, resolve_backend
 
 
-def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False):
+def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False, bulk_points=None):
     """Real boundary parameterization of the Silverstein equation.
 
     Solve c E[tau**2/|u-tau|**2]=1 for Im(u)>=0. Evaluate the imaginary
@@ -36,8 +39,13 @@ def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False):
         # the atom itself. Reuse those slots on a log grid tied to the
         # bulk scale. Its resolution is independent of the largest atom,
         # which moves by many orders of magnitude as alpha varies.
-        dense = xp.min(tau) * xp.exp(xp.linspace(-3.5, 4., extra.size, dtype=tau.dtype))
-        extra = xp.where(c < .1, extra, dense)
+        dense = xp.min(tau) * xp.exp(xp.linspace(-3.5, 4., bulk_points or extra.size, dtype=tau.dtype))
+        if bulk_points is None:
+            extra = xp.where(c < .1, extra, dense)
+        else:
+            # Host-only scoring can afford a larger grid. Keep the local
+            # atom neighborhoods for narrow bands at small aspect ratios.
+            extra = xp.concatenate((extra, dense)) if c < .1 else dense
     a = xp.sort(xp.concatenate((
         xp.exp(xp.linspace(xp.log(low), xp.log(high), 110)),
         (tau[:, None] * xp.asarray([.96, 1., 1.04], dtype=tau.dtype)).reshape(-1),
@@ -167,54 +175,137 @@ def _fixed_cdf_residual_jax(q, x, c, alpha):
     return _cdf_residual_jax(jnp.concatenate((alpha.reshape(1), q)), x, c)
 
 
-DEFAULT_ALPHA_STARTS = (1.2, 1.5, 2.0, 2.4, 3.0, 4.0, 5.0, 6.0)
+_SEED_KEYS = ("alpha", "fraction", "scale", "onset_ratio")
+_LIMITS = {"alpha": (1.08, 6.5), "fraction": (.001, .999), "onset_ratio": (1., 20.)}
 
 
-def _data_start(method, y, n, backend):
-    """Estimate a starting or fixed exponent on the retained spectrum."""
-    from .WW_sharp_mp import fit_sharp_mp
-    from .WW_powerlaw import WWFit
-    from .constants import EVALS_THRESH
-
-    if method in ("auto", "sharp_mp", "slope_mp"):
+def validate_init(init):
+    """Parse an inline JSON object or mapping without touching the caller's data."""
+    if init is None:
+        return {}
+    if isinstance(init, str):
         try:
-            mp = fit_sharp_mp(y, (len(y), n), backend=backend)
-            if (mp["converged"] and np.isfinite(mp["tail_ks"])
-                    and np.isfinite(mp["alpha"]) and mp["alpha"] > 1):
-                return "sharp_mp", float(mp["alpha"])
-        except (ValueError, FloatingPointError, OverflowError):
-            if method != "auto":
-                raise
-        if method != "auto":
-            raise ValueError("Slope-MP did not provide a usable Silverstein start")
-    elif method not in ("mle", "ww"):
-        raise ValueError("Unknown Silverstein alpha_init: " + method)
+            init = json.loads(init)
+        except ValueError as exc:
+            raise ValueError("Silverstein init must be a JSON object") from exc
+    if not isinstance(init, Mapping):
+        raise ValueError("Silverstein init must be a mapping or JSON object")
+    result = {}
+    for key, value in init.items():
+        if key == "local_search":
+            if not isinstance(value, (bool, np.bool_)):
+                raise ValueError("Silverstein init local_search must be boolean")
+            result[key] = bool(value)
+            continue
+        if key not in _SEED_KEYS:
+            raise ValueError(f"Unknown Silverstein init field: {key}")
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, Real):
+            raise ValueError(f"Silverstein init {key} must be numeric")
+        try:
+            number = float(value)
+        except OverflowError as exc:
+            raise ValueError(f"Silverstein init {key} must be finite") from exc
+        if not np.isfinite(number) or number <= 0:
+            raise ValueError(f"Silverstein init {key} must be positive and finite")
+        if key in _LIMITS:
+            lo, hi = _LIMITS[key]
+            if not lo <= number <= hi:
+                raise ValueError(f"Silverstein init {key} must be in [{lo}, {hi}]")
+        result[key] = number
+    return result
 
-    # Match the standard WeightWatcher MLE cutoff on the retained spectrum.
-    data = y[y > EVALS_THRESH]
-    if len(data) < 8 or data[0] == data[-1]:
-        raise ValueError("Insufficient resolved eigenvalues for an MLE start")
-    alpha = float(WWFit(data).alpha)
-    if not np.isfinite(alpha) or alpha <= 1:
-        raise ValueError("Invalid MLE estimate for Silverstein initialization")
-    return "mle", alpha
+
+def _seed(y, n, backend, overrides, fix_alpha):
+    """Map Slope-MP sample parameters to population starting guesses."""
+    if all(k in overrides for k in _SEED_KEYS):
+        return "explicit", tuple(overrides[k] for k in _SEED_KEYS)
+    from .WW_sharp_mp import fit_sharp_mp
+
+    mp = fit_sharp_mp(y, (len(y), n), backend=backend)
+    if not mp.get("converged"):
+        raise ValueError("Slope-MP did not converge for Silverstein initialization")
+    scale = mp.get("bulk_mean", np.nan)
+    onset = mp.get("tail_onset", np.nan)
+    if not all(isinstance(v, Real) and 0 < v < np.inf for v in (scale, onset)):
+        raise ValueError("Slope-MP returned an invalid scale or onset")
+    params = dict(alpha=mp.get("alpha"), fraction=mp.get("tail_weight"),
+                  scale=scale, onset_ratio=onset / scale)
+    params.update(overrides)
+    raw = tuple(params[k] for k in _SEED_KEYS)
+    if (not all(isinstance(v, Real) and np.isfinite(v) for v in raw)
+            or raw[0] <= 1 or not 0 < raw[1] < 1
+            or raw[3] <= 0):
+        raise ValueError("Slope-MP returned an invalid Silverstein seed")
+    if fix_alpha and not 1.08 <= raw[0] <= 6.5:
+        raise ValueError("Fixed Slope-MP alpha is outside Silverstein bounds")
+    return ("sharp_mp+override" if overrides else "sharp_mp"), raw
+
+
+def _local_starts(center, lower, upper, fix_alpha):
+    """Change one coordinate at a time, skipping duplicates at the bounds."""
+    seen = {center}
+    yield center
+    for i, step in enumerate((.5, 2., 1.25, 1.25)):
+        if i == 0 and fix_alpha:
+            continue
+        for sign in (-1, 1):
+            p = list(center)
+            p[i] = p[i] + sign * step if i == 0 else p[i] * step**sign
+            p[i] = min(upper[i], max(lower[i], p[i]))
+            start = tuple(p)
+            if start not in seen:
+                seen.add(start)
+                yield start
+
+
+# Resolve the upper tail for selection without changing the 40-atom solver.
+# Each dyadic survival interval contributes ten midpoint quadrature nodes.
+def _tail_quadrature():
+    knots = 1. - np.r_[2.**(-np.arange(13)), 0.]
+    edges = np.r_[np.linspace(knots[:-1], knots[1:], 10, endpoint=False,
+                              axis=1).ravel(), 1.]
+    return -np.log1p(-.5 * (edges[1:] + edges[:-1])), np.diff(edges)
+
+
+_LOG_QUANTILES, _MASSES = _tail_quadrature()
+
+
+def _conditional_ks(cdf):
+    """Two-sided KS for the points strictly above the first (threshold) value."""
+    if len(cdf) < 3 or 1. - cdf[0] <= np.finfo(float).eps:
+        return np.nan
+    survival = 1. - cdf[0]
+    conditional = (cdf[1:] - cdf[0]) / survival
+    n = len(conditional)
+    return float(np.max(np.abs(conditional - (np.arange(n) + .5) / n)) + .5 / n)
+
+
+def _tail_score(window, aspect, row):
+    """Score a fixed sample window with a denser, stratified population CDF."""
+    f = row["population_fraction"]
+    ratio = row["population_onset_ratio"]
+    tau = np.r_[1., ratio * np.exp(_LOG_QUANTILES / (row["alpha"] - 1))]
+    weights = np.r_[1. - f, f * _MASSES]
+    z, F, valid = _forward(tau, weights, aspect, np, refine_bulk=True, bulk_points=2048)
+    if not valid:
+        return np.nan
+    cf = np.interp(window / row["population_scale"], z, F, left=0., right=1.)
+    return _conditional_ks(cf)
 
 
 def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
-                    alpha_init=None, objective="joint", fix_alpha=False, onset_l2=0.):
-    """Fit one positive spectrum with a data-driven or explicit alpha start.
+                    init=None, objective="cdf", fix_alpha=False, onset_l2=0.):
+    """Initialize a population fit from Slope-MP on the retained spectrum.
 
-    None or "auto" tries Slope-MP, then WW MLE if the seed fails. Pass
-    "sharp_mp" or "mle" for a strict seed, 2.4 for the release 0.9.1 start,
-    or "multistart" or a sequence to minimize cost over several starts.
-    The joint objective uses the CDF and log spacings. Set objective="cdf"
-    to fit just the CDF with the same solver and population family.
-
-    fix_alpha=True conditions the fit on one strict Slope-MP exponent
-    (or a supplied scalar). Only the three nuisance parameters are fitted.
-    onset_l2 adds len(y) * onset_l2 * log(onset / scale)**2 to the cost.
-    The regularizer is disabled by default.
+    The optional init mapping or JSON object overrides alpha, fraction, scale
+    (in eigenvalue units) and onset_ratio. Supplying all four skips Slope-MP.
+    Set local_search to false inside init to solve from just the center.
+    Each start minimizes the full CDF residual (optionally with log spacings).
+    Select by conditional KS on the same upper tenth, breaking ties by cost.
+    fix_alpha removes the exponent from the search and optimization.
     """
+    overrides = validate_init(init)
+    search = overrides.pop("local_search", True)
     if objective not in ("joint", "cdf"):
         raise ValueError("Silverstein objective must be 'joint' or 'cdf'")
     if not isinstance(fix_alpha, (bool, np.bool_)):
@@ -240,53 +331,49 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     if len(y) < 20 or y[-1] <= 0 or np.any(y <= y[-1] * 1e-12):
         raise ValueError("Silverstein requires at least 20 positive, resolved modes; "
                          "rank-deficient spectra are not supported")
-    method = "auto" if alpha_init is None else alpha_init
-    if fix_alpha:
-        if isinstance(method, str) and method in ("auto", "sharp_mp", "slope_mp"):
-            method = "sharp_mp"  # No MLE fallback when Slope-MP is the constraint.
-        elif (not isinstance(method, (int, float, np.integer, np.floating))
-              or isinstance(method, (bool, np.bool_))):
-            raise ValueError("fix_alpha requires Slope-MP or one numeric exponent")
-    if isinstance(method, str) and method != "multistart":
-        source, raw = _data_start(method, y, n, backend)
-        if fix_alpha and not 1.08 <= raw <= 6.5:
-            raise ValueError("Fixed Slope-MP alpha is outside Silverstein bounds")
-        starts = np.array([np.clip(raw, 1.08, 6.5)])
-    else:
-        source = "explicit"
-        if isinstance(method, str):
-            method = DEFAULT_ALPHA_STARTS
-        starts = np.atleast_1d(np.asarray(method, dtype=float))
-        if (starts.ndim != 1 or not starts.size or not np.isfinite(starts).all()
-                or np.any(starts < 1.08) or np.any(starts > 6.5)):
-            raise ValueError("alpha_init requires finite starts in [1.08, 6.5]")
-        starts = np.unique(starts)
-        if len(starts) > 1:
-            source = "multistart"
-        raw = None
+    source, raw = _seed(y, n, backend, overrides, fix_alpha)
+    median = float(np.median(y))
+    lower = (1.08, .001, max(y[0] * .1, median * 1e-10), 1.)
+    upper = (6.5, .999, y[-1] * 2, 20.)
+    center = tuple(float(v) for v in np.clip(raw, lower, upper))
+    starts = list(_local_starts(center, lower, upper, fix_alpha)) if search else [center]
+
+    # Exclude threshold ties so that every observation is a strict exceedance.
+    threshold = y[-1 - (len(y) + 9) // 10]
+    window = y[np.searchsorted(y, threshold, side="right") - 1:]
+    if len(window) < 3:
+        raise ValueError("Silverstein tail KS requires at least two strict exceedances")
     fits = []
-    last_error = None
     for start in starts:
         try:
-            row = _fit_one(y, n, omit_top, device, float(start), objective,
+            row = _fit_one(y, n, omit_top, device, start, objective,
                            fix_alpha=fix_alpha, onset_l2=onset_l2)
-        except (_UnresolvedCDF, FloatingPointError, OverflowError) as exc:
-            last_error = exc
+            if not (row["converged"] and row["k"] >= 2 and np.isfinite(row["cost"])):
+                continue
+            row["tail_ks"] = _tail_score(window, len(y) / n, row)
+            if np.isfinite(row["tail_ks"]):
+                fits.append(row)
+        except (_UnresolvedCDF, FloatingPointError, OverflowError):
             continue
-        fits.append(row)
+    diagnostics = dict(init_source=source, init_raw=raw[0], init_clipped=raw != center,
+                       n_starts=len(starts), n_valid_starts=len(fits),
+                       tail_count=len(window) - 1)
+    diagnostics.update({key + "_center": value for key, value in zip(_SEED_KEYS, center)})
     if not fits:
-        raise last_error
-    usable = [r for r in fits if r["converged"] and r["k"] >= 2
-              and np.isfinite(r["cost"])]
-    # Preserve the public failure diagnostics if no candidate qualifies.
-    best = min(usable or fits, key=lambda r: r["cost"])
-    best.update(objective=objective, init_source=source,
-                init_raw=best["alpha_init"] if raw is None else raw,
-                init_clipped=raw is not None and raw != best["alpha_init"],
-                n_starts=len(starts), n_valid_starts=len(usable),
-                alpha_spread=float(np.ptp([r["alpha"] for r in usable]))
-                if len(usable) >= 2 else np.nan)
+        raise NoValidStarts(diagnostics)
+    best = min(fits, key=lambda r: (r["tail_ks"], r["cost"]))
+    best.update(diagnostics, objective=objective,
+                alpha_spread=float(np.ptp([r["alpha"] for r in fits]))
+                if len(fits) >= 2 else np.nan)
     return best
+
+
+class NoValidStarts(ValueError):
+    """Carry the attempted search into a failed per-layer result."""
+
+    def __init__(self, diagnostics):
+        super().__init__(f"No valid Silverstein fit from {diagnostics['n_starts']} starts")
+        self.diagnostics = diagnostics
 
 
 class _UnresolvedCDF(ValueError):
@@ -301,7 +388,7 @@ def _penalized_loss(z):
     return rho
 
 
-def _fit_one(y, n, omit_top, device, alpha_init, objective, *,
+def _fit_one(y, n, omit_top, device, seed, objective, *,
              fix_alpha=False, onset_l2=0.):
     """Optimize one start using the retained (M - omit_top) / N geometry."""
     scale = float(np.median(y))
@@ -309,8 +396,9 @@ def _fit_one(y, n, omit_top, device, alpha_init, objective, *,
     c = len(x) / n
     lower = np.array([1.08, .001, np.log(max(x[0] * .1, 1e-10)), 0.])
     upper = np.array([6.5, .999, np.log(x[-1] * 2), np.log(20.)])
-    init = np.array([alpha_init, .25, np.log(x[:max(1, int(.75 * len(x)))].mean()),
-                     np.log(1.5)])
+    alpha_init, fraction_init, scale_init, ratio_init = seed
+    init = np.array([alpha_init, fraction_init, np.log(scale_init / scale),
+                     np.log(ratio_init)])
     p0 = np.clip(init, lower + 1e-6, upper - 1e-6)
 
     def evaluate(p):
@@ -372,7 +460,8 @@ def _fit_one(y, n, omit_top, device, alpha_init, objective, *,
     u = (np.arange(len(x)) + .5) / len(x)
     ks = max(np.max(np.arange(1, len(x) + 1) / len(x) - cf),
              np.max(cf - np.arange(len(x)) / len(x)))
-    return dict(alpha_init=alpha_init, cost=float(opt.cost),
+    return dict(alpha_init=alpha_init, fraction_init=fraction_init,
+                scale_init=scale_init, onset_ratio_init=ratio_init, cost=float(opt.cost),
                 alpha_fixed=bool(fix_alpha), onset_l2=float(onset_l2),
                 penalty_cost=penalty, data_cost=float(opt.cost) - penalty,
                 alpha=float(alpha), population_alpha=float(alpha),

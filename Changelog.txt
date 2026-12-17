@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- [PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408) initializes Silverstein from the Slope-MP exponent, mixture weight, bulk mean and onset ratio. The new default fits the refined CDF from up to nine nearby starts and selects by conditional upper-decile KS. The standard WeightWatcher package remains `ww`.
+- The experimental `silverstein_init` mapping or inline JSON object replaces `silverstein_alpha_init`. At the low level use `init` in place of `alpha_init`. Supplying all four fields bypasses Slope-MP. An unavailable seed no longer triggers an MLE fallback.
+- Added center and winning seed diagnostics, conditional KS and window size. The public `D` remains full-spectrum KS. Fixed exponents and an optional log-onset penalty support controlled comparisons.
+
 ## [0.9.2] - 2026-12-16
 
 [PR #407](https://github.com/CalculatedContent/WeightWatcher/pull/407) adds controls for testing how the Silverstein population exponent depends on its starting value.

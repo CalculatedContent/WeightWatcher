@@ -35,7 +35,9 @@ def test_conditional_solve(monkeypatch, spectrum, objective, backend, weight):
 
     monkeypatch.setattr(ss, "least_squares", observe)
     fit = ss.fit_silverstein(spectrum, (128, 256), objective=objective,
-                             backend=backend, alpha_init=2., fix_alpha=True,
+                             backend=backend, fix_alpha=True,
+                             init={"alpha": 2., "fraction": .25, "scale": 1.,
+                                   "onset_ratio": 1.5, "local_search": False},
                              onset_l2=weight)
     assert calls == [3] and fit["n_valid_starts"] == 1
     assert fit["alpha_fixed"] and fit["alpha"] == fit["population_alpha"] == 2.
@@ -53,15 +55,15 @@ def test_conditional_solve(monkeypatch, spectrum, objective, backend, weight):
         assert fit["data_cost"] == pytest.approx(np.sum(np.sqrt(1 + r*r) - 1))
 
 
-@pytest.mark.parametrize("method", [None, "auto", "slope_mp", "sharp_mp"])
-def test_strict_slope_on_retained_spectrum(spectrum, method):
+def test_strict_slope_on_retained_spectrum(spectrum):
     expected = mp.fit_sharp_mp(spectrum, (128, 256))["alpha"]
     details = {}
     result = WeightWatcher().fit_powerlaw(
         np.r_[1e10, spectrum[::-1]], matrix_shape=(256, 129), xmax=1, plot=False,
         pl_package="silverstein", silverstein_details=details,
-        silverstein_alpha_init=method, silverstein_objective="cdf",
+        silverstein_init={"local_search": False},
         silverstein_fix_alpha=True, silverstein_onset_l2=.001)
+    assert result[-2] == "success"
     assert result[0] == expected == details["silverstein_alpha_init"]
     assert details["silverstein_alpha_fixed"]
     assert details["silverstein_init_source"] == "sharp_mp"
@@ -70,11 +72,29 @@ def test_strict_slope_on_retained_spectrum(spectrum, method):
     assert details["silverstein_penalty_cost"] >= 0
 
 
+def test_fixed_alpha_keeps_local_nuisance_search(monkeypatch, spectrum):
+    """Fixing alpha leaves a center and two perturbations per nuisance parameter."""
+    starts = []
+    original = ss.least_squares
+
+    def record(fun, x0, **kwargs):
+        starts.append(x0.copy())
+        return original(fun, x0, **kwargs)
+
+    monkeypatch.setattr(ss, "least_squares", record)
+    init = {"alpha": 2., "fraction": .25, "scale": 1., "onset_ratio": 1.5}
+    row = ss.fit_silverstein(spectrum, (128, 256), init=init, fix_alpha=True)
+    assert row["alpha"] == row["alpha_init"] == init["alpha"]
+    assert row["n_starts"] == 7
+    assert np.shape(starts) == (7, 3)
+    assert len(np.unique(starts, axis=0)) == 7
+
+
 @pytest.mark.parametrize("bad", ["mle", "ww", "multistart", [2.], [2., 3.], True,
                                  1., 7., np.inf, np.nan])
-def test_fixed_rejects_other_seeds(spectrum, bad):
+def test_fixed_rejects_invalid_alpha(spectrum, bad):
     with pytest.raises(ValueError, match="alpha"):
-        ss.fit_silverstein(spectrum, (128, 256), alpha_init=bad, fix_alpha=True)
+        ss.fit_silverstein(spectrum, (128, 256), init={"alpha": bad}, fix_alpha=True)
 
 
 @pytest.mark.parametrize("bad", [True, -1., "0.1", np.inf, np.nan, None])
@@ -84,21 +104,25 @@ def test_invalid_regularization(spectrum, bad):
 
 
 def test_no_mle_fallback_or_clipping(monkeypatch, spectrum):
-    for result in [dict(converged=False), dict(converged=True, tail_ks=.02, alpha=7.)]:
+    for result in [dict(converged=False), dict(converged=True, tail_ks=.02, alpha=7.,
+                                              tail_weight=.2, bulk_mean=1., tail_onset=2.)]:
         monkeypatch.setattr(mp, "fit_sharp_mp", lambda *a, **kw: result)
         with pytest.raises(ValueError, match="Slope-MP"):
             ss.fit_silverstein(spectrum, (128, 256), fix_alpha=True)
 
 
-def test_analyze_conditional():
+def test_analyze_conditional(spectrum):
     torch = pytest.importorskip("torch")
-    layer = torch.nn.Linear(96, 48, bias=False)
+    layer = torch.nn.Linear(256, 128, bias=False, dtype=torch.float64)
     with torch.no_grad():
-        layer.weight.copy_(torch.tensor(np.random.default_rng(17).normal(size=(48, 96))))
+        layer.weight.zero_()
+        layer.weight[:, :128].copy_(torch.diag(torch.from_numpy(np.sqrt(spectrum))))
     watcher = WeightWatcher(model=torch.nn.Sequential(layer))
-    row = watcher.analyze(pl_package="silverstein", silverstein_alpha_init=2.12345,
+    row = watcher.analyze(pl_package="silverstein",
+                          silverstein_init={"alpha": 2.12345, "local_search": False},
                           silverstein_fix_alpha=True, silverstein_onset_l2=.001,
                           silverstein_objective="cdf", plot=False, savefig=False).iloc[0]
+    assert row.status == "success"
     assert row.silverstein_alpha_fixed
     assert row.silverstein_population_alpha == row.silverstein_alpha_init == 2.12345
     assert row.silverstein_onset_l2 == .001

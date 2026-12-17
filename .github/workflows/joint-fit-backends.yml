@@ -1,6 +1,16 @@
 name: Joint spectral fitting backend parity
 
 on:
+  pull_request:
+    paths:
+      - 'weightwatcher/WW_silverstein.py'
+      - 'weightwatcher/WW_sharp_mp.py'
+      - 'weightwatcher/WW_fit_backends.py'
+      - 'weightwatcher/weightwatcher.py'
+      - 'tests/test_silverstein*.py'
+      - 'tests/test_sharp_mp*.py'
+      - 'tests/test_joint_*.py'
+      - '.github/workflows/joint-fit-backends.yml'
   push:
     branches: [master, feature/silverstein-accelerated-erg]
   workflow_dispatch:
@@ -22,7 +32,7 @@ env:
 
 jobs:
   jax-cpu:
-    if: github.event_name == 'push' || inputs.hardware == 'cpu'
+    if: github.event_name != 'workflow_dispatch' || inputs.hardware == 'cpu'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     strategy:
@@ -47,7 +57,8 @@ jobs:
           python -m pip install "pytest>=8,<10" numpy==1.26.4 scipy==1.13.1 "pandas<3" "matplotlib<3.10" scikit-learn==1.5.2 powerlaw==1.5 "jax==0.4.38" -e .
       - name: Numerical tests, API examples and slope regressions
         run: |
-          python -m pytest tests/test_joint_fit_backends.py tests/test_joint_device_safety.py tests/test_silverstein_extended.py tests/test_sharp_mp.py tests/test_sharp_mp_erg.py tests/test_sharp_mp_numerics.py tests/test_sharp_mp_regressions.py -v -ra --tb=short --junitxml=joint-results.xml
+          python -m pytest tests/test_joint_*.py tests/test_silverstein*.py tests/test_sharp_mp*.py \
+            -v -ra --tb=short --junitxml=joint-results.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -72,7 +83,8 @@ jobs:
           python -m pip install -e . pytest
       - name: Test actual device fit kernels without CPU fallback
         run: |
-          python -m pytest tests/test_joint_fit_backends.py tests/test_joint_device_safety.py tests/test_silverstein_extended.py -v -ra --tb=short --junitxml=native-results.xml
+          python -m pytest tests/test_joint_*.py tests/test_silverstein*.py \
+            -v -ra --tb=short --junitxml=native-results.xml
       - uses: actions/upload-artifact@v4
         if: always()
         with:

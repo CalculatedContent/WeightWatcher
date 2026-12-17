@@ -1,0 +1,89 @@
+name: Fixed Slope-MP Silverstein replay
+on:
+  push:
+    branches: ['experiment/verify-fixed-slope']
+    paths: ['.github/workflows/ijepa-fixed-slope.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  fixed-alpha:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      OPENBLAS_NUM_THREADS: '1'
+      OMP_NUM_THREADS: '1'
+      MKL_NUM_THREADS: '1'
+      MPLBACKEND: Agg
+      JAX_ENABLE_X64: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: dcf46e2d988ab3e8b28541a776dad4ad15e2eb52
+          path: reference
+          sparse-checkout: experiments/ijepa_density
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Build WeightWatcher from this source tree
+        run: |
+          python -m pip install numpy==2.3.5 scipy==1.17.0 pandas==2.2.3 matplotlib==3.10.8 scikit-learn==1.8.0 powerlaw==2.0.0 'jax[cpu]==0.6.2' pytest .
+      - name: Verify strict fixed alpha on CPU and JAX CPU
+        run: python -m pytest -q tests/test_silverstein_fixed.py
+      - name: Replay nine nuisance starts with a single exponent on I-JEPA block 31
+        run: |
+          mkdir -p results
+          PYTHONPATH=reference/experiments/ijepa_density python - <<'PY'
+          import numpy as np, pandas as pd
+          from scipy.integrate import trapezoid
+          from unittest.mock import patch
+          from itertools import combinations
+          import weightwatcher.WW_silverstein as ss
+          from study import spectrum, M, N, starts, density
+          e, source = spectrum(None, True)
+          seed = ss.fit_silverstein(e, (M,N), fix_alpha=True, objective="cdf")
+          assert abs(seed["alpha"] - 2.80191765406516) < .0005
+          assert seed["init_source"] == "sharp_mp" and seed["n_valid_starts"] == 1
+          print(source, "Fixed Slope-MP", seed["alpha"])
+          original = ss.least_squares
+          rows, distances = [], []
+          grid = np.geomspace(1e-5,1e5,131073)
+          for weight in (0.,.001):
+              curves = {}
+              for label,group,_,f,s,r in starts():
+                  if group=="alpha" and label!="Slope-MP":
+                      continue
+                  def custom(fun,x0,**kw):
+                      assert len(x0)==3
+                      return original(fun,[f,x0[1]+np.log(s),np.log(r)],**kw)
+                  with patch.object(ss,"least_squares",custom):
+                      d = ss.fit_silverstein(e,(M,N),alpha_init=seed["alpha"],
+                              fix_alpha=True,objective="cdf",onset_l2=weight)
+                  assert d["alpha"] == seed["alpha"] and d["n_valid_starts"] == d["n_starts"] == 1
+                  row = dict(weight=weight,label=label,alpha=d["alpha"],fraction=d["population_fraction"],
+                             scale=d["population_scale"],ratio=d["population_onset_ratio"],k=d["k"],
+                             ks=d["cdf_ks"],cost=d["cost"])
+                  pdf,cdf,_ = density(row,grid)
+                  row["mass"] = trapezoid(pdf,grid)
+                  assert abs(row["mass"] - 1.) < .001
+                  rows.append(row)
+                  curves[label]=pdf,cdf
+              for (a,(pa,ca)),(b,(pb,cb)) in combinations(curves.items(),2):
+                  distances.append(dict(weight=weight,a=a,b=b,tv=trapezoid(abs(pa-pb),grid)/2,
+                                        cdf_max=max(abs(ca-cb))))
+          df, pairs = pd.DataFrame(rows), pd.DataFrame(distances)
+          assert len(df)==18 and len(pairs)==72
+          df.to_csv("results/fits.csv",index=False)
+          pairs.to_csv("results/pairs.csv",index=False)
+          print(df.to_string(index=False))
+          print(pairs.groupby("weight")[["tv","cdf_max"]].max())
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ijepa-fixed-alpha
+          path: results/
+          if-no-files-found: error

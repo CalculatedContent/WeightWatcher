@@ -187,7 +187,7 @@ def test_refinement_preserves_small_aspect_grid():
 
 
 @pytest.mark.parametrize("bound", [1.08, 6.5])
-def test_free_bound_cannot_win_tail_ks(monkeypatch, bound):
+def test_bound_winner_does_not_promote_runner_up(monkeypatch, bound):
     def solve(y, n, omit, device, start, objective, **kwargs):
         pinned = start[0] == SEED["alpha"]
         return dict(alpha=bound if pinned else start[0], alpha_at_bound=pinned,
@@ -196,9 +196,10 @@ def test_free_bound_cannot_win_tail_ks(monkeypatch, bound):
     monkeypatch.setattr(ss, "_fit_one", solve)
     monkeypatch.setattr(ss, "_tail_score", lambda w, c, r: .01 if r["alpha_at_bound"]
                         else 1. / r["alpha"])
-    result = ss.fit_silverstein(np.arange(1., 33.), (32, 32), init=SEED)
-    assert result["alpha"] == 3. and result["n_valid_starts"] == 2
-    assert result["alpha_spread"] == 1.
+    with pytest.raises(ss.NoValidStarts, match="unresolved") as error:
+        ss.fit_silverstein(np.arange(1., 33.), (32, 32), init=SEED)
+    assert error.value.diagnostics["tail_ks"] == .01
+    assert error.value.diagnostics["n_valid_starts"] == 9
 
 
 def test_all_pinned_fails_but_fixed_bound_is_allowed(monkeypatch):
@@ -215,6 +216,6 @@ def test_all_pinned_fails_but_fixed_bound_is_allowed(monkeypatch):
         silverstein_init=init, silverstein_details=details)
     assert result[-2] == "failed"
     assert details["silverstein_alpha_at_bound"]
-    assert details["silverstein_n_valid_starts"] == 0
+    assert details["silverstein_n_valid_starts"] == 1
     assert "alpha bound" in details["silverstein_error"]
     assert ss.fit_silverstein(y, (32, 32), init=init, fix_alpha=True)["alpha"] == 6.5

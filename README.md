@@ -23,7 +23,7 @@ It can be used to:
 - layer warning labels: over-trained; under-trained
 
 
-**WeightWatcher 0.9.2 (source)** · [Analysis options](#analysis-options-in-092) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [PR #407](https://github.com/CalculatedContent/WeightWatcher/pull/407)
+**WeightWatcher on `master`** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
 
 ## Quick Links
 
@@ -58,13 +58,13 @@ Install the latest published package from PyPI.
 python -m pip install weightwatcher
 ```
 
-To install **0.9.2 from source** (which may be newer than the PyPI release):
+The Silverstein examples below use the `silverstein_init` API from [PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408). To use these changes before the next PyPI release, install from `master`.
 
 ```sh
 git clone https://github.com/CalculatedContent/WeightWatcher.git
 cd WeightWatcher
 python -m pip install .
-python -c "import weightwatcher as ww; print(ww.__version__)"  # 0.9.2
+python -c "import weightwatcher as ww; print(ww.__version__)"
 ```
 
 If you already have a checkout, update it to the latest `master` before installing.
@@ -101,7 +101,9 @@ summary = watcher.get_summary(details)
       'stable_rank': 20.90}
 ```
 
-## Analysis options in 0.9.2
+<a id="analysis-options-in-092"></a>
+
+## Analysis options
 
 The default estimator is still `pl_package="ww"`, the WeightWatcher
 maximum likelihood fit. You can enable each diagnostic independently.
@@ -110,7 +112,7 @@ maximum likelihood fit. You can enable each diagnostic independently.
 | --- | --- | --- |
 | [Count correlation traps](#correlation-traps) | `analyze(traps=True)` | `num_traps`, `rand_distance`, `max_rand_eval` |
 | [Fit an effective MP bulk + Pareto tail](#sharp-mp) | `analyze(pl_package="sharp_mp")` | Empirical tail `alpha`, `xmin`, fit diagnostics |
-| [Fit a correlated covariance population](#silverstein-experimental) | `analyze(pl_package="silverstein")` | *Population* `alpha`, `silverstein_population_onset`, full-spectrum KS |
+| [Fit a correlated covariance population](#silverstein-experimental) | `analyze(pl_package="silverstein")` | *Population* `alpha`, `silverstein_alpha_spread`, conditional tail KS and full-spectrum KS |
 | [Measure the ERG gap](#erg-gap) | `analyze(ERG=True)` or `analyze(detX=True)` | `num_ERG_spikes` and signed `ERG_gap` |
 | [Compare left and right singular vectors](#paired-singular-vectors-and-entropy) | `analyze(vectors=True)` or `analyze_vectors()` | Layer summaries or one row per mode |
 | [Inspect an individual expert](#mixture-of-experts-checkpoints) | `include_moe_experts=True` in `describe()` and `analyze()` | Named, read-only expert projections |
@@ -198,99 +200,131 @@ $\log g$. `detX_val` is the crossing eigenvalue in its original units and
 
 ### Silverstein (experimental)
 
-**Introduced in 0.9.1.** The Silverstein estimator is an opt-in *correlated-population*
-alternative to the Sharp MP bulk + empirical Pareto tail fit. It uses the
-generalized Marchenko–Pastur/Silverstein Stieltjes equation, not a tail-only
-power-law regression. The default `pl_package="ww"` still uses the original
-WeightWatcher estimator.
-
-**New in 0.9.2.** Use `silverstein_objective="cdf"` for the refined CDF-only fit.
-To measure sensitivity to the starting exponent, set
-`silverstein_alpha_init="multistart"` and inspect `silverstein_alpha_spread`.
-
-**Initialization.** The default Silverstein fit runs one population solve.
-It starts from the Sharp MP (Slope-MP) exponent on the retained spectrum.
-If the slope estimate fails, the WW MLE supplies the starting value.
-This fallback only initializes the solver. A failed Silverstein fit still
-reports failure. The seed is an empirical exponent and the output is a
-population exponent. These two parameters can differ.
-
-| `silverstein_alpha_init` | Behavior |
-| --- | --- |
-| `None` or `"auto"` | Slope-MP, with MLE as the fallback seed |
-| `"sharp_mp"` or `"slope_mp"` | Require a valid Slope-MP seed |
-| `"mle"` or `"ww"` | Require a WW MLE seed using the standard eigenvalue cutoff |
-| `2.4` | Original 0.9.1 initialization. Other scalars in [1.08, 6.5] are allowed |
-| `"multistart"` | Try 1.2, 1.5, 2.0, 2.4, 3.0, 4.0, 5.0 and 6.0 |
-| A numeric sequence | Try each distinct value and keep the lowest valid soft-L1 cost |
-
-The output reports `silverstein_init_source`, `silverstein_init_raw`,
-`silverstein_init_clipped` and `silverstein_alpha_init` (selected start after
-applying the solver bounds). Multistart reports `silverstein_cost`,
-`silverstein_n_starts`, `silverstein_n_valid_starts` and
-`silverstein_alpha_spread` (maximum minus minimum fitted exponent among
-usable starts, NaN for fewer than two). The spread measures sensitivity
-to initialization. Single-start fits do not estimate that sensitivity.
-
-**Objective.** The default `silverstein_objective="joint"` keeps the 0.9.1
-CDF and log-spacing residuals. The experimental `"cdf"` option fits the CDF alone.
-For a retained aspect ratio of at least 0.1, this option reuses duplicate
-grid points to sample the bulk on a log grid anchored to the smallest
-population atom. This keeps the grid length fixed as alpha changes.
-Smaller aspect ratios retain the local grid around each atom.
-When predicted probabilities are nearly flat,
-the log-spacing floor can dominate the loss. Use the same objective when
-comparing solver costs. Compare full-spectrum KS or CDF RMSE across
-objectives. Good CDF agreement alone cannot establish a unique population
-exponent. The low-level `fit_silverstein` keywords are `alpha_init` and
-`objective`.
+Select `pl_package="silverstein"` to fit a population covariance model. The
+standard WeightWatcher estimator remains `pl_package="ww"`.
 
 ~~~python
-# One Silverstein solve with a Slope-MP seed and the CDF-only residual
-details = watcher.analyze(pl_package="silverstein", silverstein_alpha_init="sharp_mp",
-                          silverstein_objective="cdf", plot=False)
-# Reproduce 0.9.1
-legacy = watcher.analyze(pl_package="silverstein", silverstein_alpha_init=2.4,
-                         silverstein_objective="joint", plot=False)
+details = watcher.analyze(pl_package="silverstein", ERG=True, plot=False)
+print(details[["status", "alpha", "silverstein_alpha_center",
+               "silverstein_alpha_init", "silverstein_n_valid_starts",
+               "silverstein_alpha_spread", "silverstein_tail_ks", "D"]])
 ~~~
 
-Use the opt-in population-covariance estimator:
+#### How the fit starts
+
+Silverstein first calls Slope-MP once on the retained eigenvalues of each
+matrix, after any `xmax` omission. Slope-MP supplies four initial estimates.
+The Silverstein solver refits them using the actual retained aspect ratio.
+It needs no singular vectors or extra SVD.
+
+| Initialization field | Source in Slope-MP | Allowed override | Nearby starts |
+|---|---|---|---|
+| `alpha` | Exponent | 1.08 to 6.5 | Add or subtract 0.5 |
+| `fraction` | Fitted mixture weight | 0.001 to 0.999 | Halve or double |
+| `scale` | Bulk mean in eigenvalue units | Positive and finite | Multiply by 0.8 or 1.25 |
+| `onset_ratio` | Tail onset divided by bulk mean | 1 to 20 | Multiply by 0.8 or 1.25 |
+
+The default search starts at the center and changes one coordinate at a
+time. The solver clips the center and trial points to its bounds and drops
+duplicates, leaving up to nine starts. Scale bounds depend on the retained
+spectrum. A trial point only initializes a solve. All four parameters can
+move during each solve.
+
+Each solve minimizes the full-spectrum CDF residual with a robust soft-L1
+loss. Use `silverstein_objective="joint"` to include log spacings. The
+default `"cdf"` grid concentrates more points in the bulk for aspect
+ratios of at least 0.1. Both objectives use 40 midpoint Pareto quantiles.
+
+#### Choosing a fit
+
+The solver compares converged fits with at least two candidate population
+modes on the **same upper tenth** of the sample spectrum. For m retained
+eigenvalues, take the next eigenvalue below the largest ceil(m/10) as the
+threshold u. Only values strictly above u enter the comparison. For example,
+384 distinct eigenvalues give 39 observations above the 40th largest.
+
+The conditional model CDF is `(F(x) - F(u)) / (1 - F(u))`. For this
+diagnostic, a denser 130-point stratified population grid resolves the upper
+quantiles. The smallest two-sided conditional KS wins, with solver cost
+breaking ties. `silverstein_tail_ks` and `silverstein_tail_count` describe
+that comparison. `D` remains the full-spectrum KS of the 40-point fit.
+Conditioning tests tail shape and removes the error in the predicted number
+of exceedances. These distances are descriptive, without calibrated p-values.
+
+#### Override the starting point
+
+Pass a dictionary or an inline JSON object string to `silverstein_init` in
+`analyze` or `fit_powerlaw`. The low-level `fit_silverstein` accepts the
+same object as `init`. A partial override fills missing fields from
+Slope-MP. Providing all four skips Slope-MP. Set `local_search` to false
+to run just the center. This still lets the solver refine all four parameters.
+To read a JSON file, pass the parsed object to `analyze`.
 
 ~~~python
-details = watcher.analyze(pl_package="silverstein", pl_backend="cpu",
-                          ERG=True, plot=False)
-print(details[["alpha", "silverstein_population_onset", "num_pl_spikes",
-               "ERG_gap_old", "ERG_gap_new", "pl_backend_used"]])
+import json
+
+with open("silverstein.json", encoding="utf-8") as stream:
+    seed = json.load(stream)  # For example, {"fraction": 0.15}
+details = watcher.analyze(pl_package="silverstein", silverstein_init=seed,
+                          plot=False)
 ~~~
 
-For the two opt-in joint fitters, `pl_backend` selects `"cpu"` (the
-default), `"jax_cpu"`, `"gpu"`, `"tpu"`, or `"auto"`. The optional JAX
-residual/Jacobian kernels execute on the requested device; SciPy optimization
-and final diagnostics remain on the host. Requests for unavailable explicit
-hardware fail rather than silently running on CPU. Native GPU/TPU accuracy
-and speedups still require hardware-specific validation.
+~~~python
+# Supply a fraction and let Slope-MP estimate the other three values.
+details = watcher.analyze(pl_package="silverstein",
+                          silverstein_init={"fraction": 0.15}, plot=False)
 
-The Silverstein equation maps a population covariance distribution (a point
-mass plus a 40-midpoint-quantile Pareto component) to the empirical sample
-covariance spectrum. The default objective uses the full CDF and local probability masses,
-without an alpha=2 or ERG target. Alpha is a **population exponent**, not an
-independent estimate of the empirical spectral-tail exponent. The finite
-population grid approximates the unbounded model, not a fitted truncated
-Pareto. The solver is adapted from the original research prototype, with
-more iterations and narrow-band refinement for small aspect ratios.
+# Replay one supplied starting point in the eigenvalue units of this layer.
+seed = '{"alpha": 2.4, "fraction": 0.25, "scale": 1.0, "onset_ratio": 1.5, "local_search": false}'
+details = watcher.analyze(pl_package="silverstein", silverstein_init=seed,
+                          plot=False)
+~~~
 
-- `silverstein_population_onset` and `silverstein_population_scale` are in
-  eigenvalue units; `silverstein_population_fraction` is the fitted population mass.
-- `num_pl_spikes` / `silverstein_population_k` is the rounded population
-  fraction times the fitted dimension. It is a candidate ECS rank, not a
-  validated empirical eigenvector membership rule.
-- `xmin` / `silverstein_empirical_cutoff` is the eigenvalue at that candidate
-  top-k rank, not the population onset.
-- `D` / `silverstein_cdf_ks` is the full-ESD KS distance, not the conditional
-  tail KS used by Sharp MP; `sigma` is NaN and no calibrated p-value is claimed.
-- Failed fits and fewer than two candidate modes return failed status;
-  no MLE substitution or forced exponent. A complete, positive, numerically
-  resolved matrix spectrum with at least 20 modes is required.
+This replaces the 0.9.2 `silverstein_alpha_init` argument and alpha-only
+grid. For a single custom exponent use
+`silverstein_init={"alpha": 2.4, "local_search": False}`. An unusable
+Slope-MP seed fails the layer unless all four values are supplied. The
+estimator no longer substitutes an MLE seed. A layer also fails if fewer
+than two strict exceedances are available or no valid candidate survives.
+Check `status` and `silverstein_error`.
+
+- `silverstein_init_source` identifies Slope-MP, partial override or explicit input.
+- `silverstein_{alpha,fraction,scale,onset_ratio}_center` records the bounded
+  center. The corresponding `_init` fields give the winning starting point
+  before the solver moves free variables just inside its bounds.
+- `silverstein_n_starts`, `silverstein_n_valid_starts` and
+  `silverstein_alpha_spread` report the search size, valid count and range of
+  fitted exponents. The range is undefined for fewer than two valid starts.
+
+A small `silverstein_tail_ks` means the selected fit closely matches the
+observed tail shape. If `silverstein_alpha_spread` is large, other starts
+led to different exponents. Treat the reported exponent and candidate ECS
+rank as sensitive to initialization. The spread measures sensitivity and
+does not give a confidence interval.
+
+**Optional fixed exponent.** `silverstein_fix_alpha=True` holds the
+initial exponent fixed and excludes it from the perturbations and Jacobian.
+A fixed Slope-MP exponent must already lie within bounds. To hold your own
+exponent fixed, specify `alpha` inside `silverstein_init`. The optional
+`silverstein_onset_l2` adds `m * silverstein_onset_l2 * log(onset_ratio)**2`
+to the robust fit cost. The default weight is zero. Inspect
+`silverstein_data_cost` and `silverstein_penalty_cost` separately.
+
+#### Interpreting the population fit
+
+The Silverstein equation maps a population covariance distribution with
+one bulk atom and a Pareto component into a sample spectrum. The exponent
+describes the population model. Several parameter combinations may agree
+closely with the observed spectrum.
+
+- `silverstein_population_onset` and `silverstein_population_scale` use
+  eigenvalue units. `silverstein_population_fraction` gives the fitted mixture mass.
+- `num_pl_spikes` and `silverstein_population_k` give the fitted population
+  fraction times the retained dimension, rounded to an integer. Treat this
+  as a candidate ECS rank. Validating retained modes requires a separate test.
+- `xmin` and `silverstein_empirical_cutoff` give the eigenvalue at that rank.
+- Silverstein requires one complete, positive, numerically resolved
+  spectrum with at least 20 retained modes. It reports `sigma` as NaN.
 
 With ERG enabled, both joint estimators report:
 
@@ -691,7 +725,9 @@ details = watcher.analyze(min_evals=50, max_evals=500)
 #### Choose a power-law fit
 
 Use the default `pl_package="ww"` for maximum likelihood estimation or
-[Sharp MP](#sharp-mp) for a joint bulk and tail fit. For a truncated
+[Sharp MP](#sharp-mp) for a joint bulk and tail fit. To estimate a population
+exponent, use [Silverstein](#silverstein-experimental) with
+`pl_package="silverstein"`. For a truncated
 power law, use `pl_package="powerlaw"` with `fit="TPL"` or `fit="E_TPL"`.
 These fits report both the exponent `alpha` and the cutoff parameter `Lambda`.
 

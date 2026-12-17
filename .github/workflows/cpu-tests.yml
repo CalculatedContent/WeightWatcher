@@ -1,6 +1,16 @@
 name: WeightWatcher CPU tests
 
 on:
+  pull_request:
+    paths:
+      - 'weightwatcher/WW_silverstein.py'
+      - 'weightwatcher/WW_sharp_mp.py'
+      - 'weightwatcher/WW_fit_backends.py'
+      - 'weightwatcher/weightwatcher.py'
+      - 'tests/test_silverstein*.py'
+      - 'tests/test_sharp_mp*.py'
+      - 'tests/test_joint_*.py'
+      - '.github/workflows/cpu-tests.yml'
   push:
     branches: [master, feature/tpu-spectral-solvers, feature/silverstein-accelerated-erg]
   workflow_dispatch:

@@ -232,6 +232,34 @@ applying the solver bounds). Multistart reports `silverstein_cost`,
 usable starts, NaN for fewer than two). The spread measures sensitivity
 to initialization. Single-start fits do not estimate that sensitivity.
 
+**Fixed exponent experiment.** Set `silverstein_fix_alpha=True` to hold the
+Slope-MP exponent constant for the entire solve. The optimizer fits only
+population tail fraction, bulk scale and onset divided by scale. This is
+a conditional density fit. Its reported alpha comes from Slope-MP and
+cannot serve as independent evidence for a population exponent.
+
+```python
+details = watcher.analyze(
+    pl_package="silverstein", silverstein_objective="cdf",
+    silverstein_fix_alpha=True, silverstein_onset_l2=0.0, plot=False
+)
+```
+
+In fixed mode, `None`, `"auto"`, `"sharp_mp"` and `"slope_mp"` require a
+successful in-bounds Slope-MP fit on the retained eigenvalues. A scalar
+in [1.08, 6.5] can supply a precomputed exponent. The fit fails if the
+estimate is unavailable or out of bounds. This mode rejects MLE starts
+and sequences and never falls back, clips alpha or scans exponents.
+
+The optional `silverstein_onset_l2` adds
+`n * silverstein_onset_l2 * log(onset / scale)**2` to the robust data
+cost for `n` retained eigenvalues. Positive weights favor an onset close
+to the bulk scale and can bias the density. The default is zero.
+Inspect `silverstein_alpha_fixed`, `silverstein_onset_l2`,
+`silverstein_data_cost` and `silverstein_penalty_cost` alongside the KS
+distance. A fixed exponent can still yield an unstable density or rank.
+The default continues to fit all four parameters.
+
 **Objective.** The default `silverstein_objective="joint"` keeps the 0.9.1
 CDF and log-spacing residuals. The experimental `"cdf"` option fits the CDF alone.
 For a retained aspect ratio of at least 0.1, this option reuses duplicate

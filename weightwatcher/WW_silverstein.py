@@ -66,11 +66,15 @@ def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False, bulk_points=None):
         value = c * xp.sum(w / xp.maximum(dn * dn + bn * bn, tiny), axis=1)
         return xp.where(value > 1, b, lo), xp.where(value > 1, hi, b)
 
+    # In float64 the small finite differences near the log-onset bound
+    # must resolve the forward CDF beyond the old 34-step bisection error.
+    # In float32, 34 steps already reach the arithmetic precision limit.
+    iterations = 52 if np.dtype(tau.dtype).itemsize >= 8 else 34
     if jax is None:
-        for i in range(34):
+        for i in range(iterations):
             floor, ceiling = step(i, (floor, ceiling))
     else:
-        floor, ceiling = jax.lax.fori_loop(0, 34, step, (floor, ceiling))
+        floor, ceiling = jax.lax.fori_loop(0, iterations, step, (floor, ceiling))
     b = xp.where(active, xp.sqrt(floor) * xp.sqrt(ceiling),
                  xp.maximum(a * 1e-13, 1e-16))
     # Re(u*tau/(u-tau)), using scaled real arithmetic.

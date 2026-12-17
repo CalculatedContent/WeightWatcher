@@ -287,7 +287,10 @@ grid. For a single custom exponent use
 Slope-MP seed fails the layer unless all four values are supplied. The
 estimator no longer substitutes an MLE seed. A layer also fails if fewer
 than two strict exceedances are available or no valid candidate survives.
-Check `status` and `silverstein_error`.
+Check `status` and `silverstein_error`. A winning free exponent at either alpha bound
+reports an unresolved fit. The solver uses 52 bisections for float64
+and 34 for float32 to improve the accuracy of the forward CDF.
+Numerical precision cannot guarantee a unique population fit.
 
 - `silverstein_init_source` identifies Slope-MP, partial override or explicit input.
 - `silverstein_{alpha,fraction,scale,onset_ratio}_center` records the bounded

@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - [PR #410](https://github.com/CalculatedContent/WeightWatcher/pull/410) reports an unresolved Silverstein exponent when the winning free fit reaches either alpha bound. Explicitly fixed exponents remain supported.
 
+- Silverstein uses 52 bisection iterations for float64 forward CDFs (34 for float32) to resolve small finite differences near the log-onset bound. The model, initialization and selection rule are unchanged. The Muon L1 K derivative regression records the observed failure case.
+
 ## [0.9.3] - 2026-12-17
 
 ### Changed

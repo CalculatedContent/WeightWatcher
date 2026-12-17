@@ -1,0 +1,37 @@
+{
+  "fashion": {
+    "sha256": "001a23288bb318a0d53260d8bb5d2dba1738147c0ac4ae3b722944ff90980889",
+    "matrices": 72,
+    "modes": 12528
+  },
+  "ijepa": {
+    "sha256": "fd52a1080c799a62ddbc319397b208792b6560f9262cd7e50bb78054524ec67a",
+    "matrices": 193,
+    "modes": 246348
+  },
+  "modern29m": {
+    "sha256": "80c3d885e1d99184ba72471e91ae522fb62598a0e07bab05dbd68fd8cf08609b",
+    "matrices": 43,
+    "modes": 13440
+  },
+  "setol": {
+    "sha256": "6e036cd6a6382967008cf56e6fe9d2dc8adb660bac0d2f8bb5b44d8755f4cc33",
+    "matrices": 90,
+    "modes": 12300
+  },
+  "shakespeare_all": {
+    "sha256": "3acdf98497efdc9237c376c00bf0f824fb1b6c8f1b0386044788915664c5ac46",
+    "matrices": 390,
+    "modes": 48015
+  },
+  "vgg11": {
+    "sha256": "b6b32231d736ca709b388113f64b9ee087b661d87cffc9cc43b546d7dbccea96",
+    "matrices": 3,
+    "modes": 9192
+  },
+  "vgg16": {
+    "sha256": "b9edb64b30f16e85c7e52c5a6c07e6e4f867be7595b373654b0dba49ab42356e",
+    "matrices": 3,
+    "modes": 9192
+  }
+}

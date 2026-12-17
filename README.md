@@ -23,7 +23,7 @@ It can be used to:
 - layer warning labels: over-trained; under-trained
 
 
-**WeightWatcher on `master`** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
+**WeightWatcher 0.9.3** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
 
 ## Quick Links
 
@@ -58,7 +58,8 @@ Install the latest published package from PyPI.
 python -m pip install weightwatcher
 ```
 
-The Silverstein examples below use the `silverstein_init` API from [PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408). To use these changes before the next PyPI release, install from `master`.
+The Silverstein examples use the `silverstein_init` API introduced in 0.9.3.
+To install the development version from GitHub, run the following commands.
 
 ```sh
 git clone https://github.com/CalculatedContent/WeightWatcher.git

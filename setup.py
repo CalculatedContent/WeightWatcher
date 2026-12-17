@@ -58,7 +58,7 @@ setup(
                         'tqdm'],
     entry_points = '''
         [console_scripts]
-        weightwatcher=weightwatcher:main
+        weightwatcher=weightwatcher.weightwatcher:main
     ''',
     classifiers = [
         "Development Status :: 3 - Alpha",

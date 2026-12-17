@@ -302,6 +302,7 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     Set local_search to false inside init to solve from just the center.
     Each start minimizes the full CDF residual (optionally with log spacings).
     Select by conditional KS on the same upper tenth, breaking ties by cost.
+    If the winning free exponent hits a bound, report the fit as unresolved.
     fix_alpha removes the exponent from the search and optimization.
     """
     overrides = validate_init(init)
@@ -362,6 +363,9 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     if not fits:
         raise NoValidStarts(diagnostics)
     best = min(fits, key=lambda r: (r["tail_ks"], r["cost"]))
+    if not fix_alpha and best.get("alpha_at_bound", False):
+        diagnostics.update(alpha_at_bound=True, tail_ks=best["tail_ks"], cost=best["cost"])
+        raise NoValidStarts(diagnostics)
     best.update(diagnostics, objective=objective,
                 alpha_spread=float(np.ptp([r["alpha"] for r in fits]))
                 if len(fits) >= 2 else np.nan)
@@ -372,7 +376,10 @@ class NoValidStarts(ValueError):
     """Carry the attempted search into a failed per-layer result."""
 
     def __init__(self, diagnostics):
-        super().__init__(f"No valid Silverstein fit from {diagnostics['n_starts']} starts")
+        if diagnostics.get("alpha_at_bound"):
+            super().__init__("Silverstein exponent unresolved: best fit hit an alpha bound")
+        else:
+            super().__init__(f"No valid Silverstein fit from {diagnostics['n_starts']} starts")
         self.diagnostics = diagnostics
 
 

@@ -184,3 +184,38 @@ def test_refinement_preserves_small_aspect_grid():
     new = _forward(tau, w, .01, np, refine_bulk=True)
     for a, b in zip(old, new):
         np.testing.assert_array_equal(a, b)
+
+
+@pytest.mark.parametrize("bound", [1.08, 6.5])
+def test_bound_winner_does_not_promote_runner_up(monkeypatch, bound):
+    def solve(y, n, omit, device, start, objective, **kwargs):
+        pinned = start[0] == SEED["alpha"]
+        return dict(alpha=bound if pinned else start[0], alpha_at_bound=pinned,
+                    converged=True, k=10, cost=.01)
+
+    monkeypatch.setattr(ss, "_fit_one", solve)
+    monkeypatch.setattr(ss, "_tail_score", lambda w, c, r: .01 if r["alpha_at_bound"]
+                        else 1. / r["alpha"])
+    with pytest.raises(ss.NoValidStarts, match="unresolved") as error:
+        ss.fit_silverstein(np.arange(1., 33.), (32, 32), init=SEED)
+    assert error.value.diagnostics["tail_ks"] == .01
+    assert error.value.diagnostics["n_valid_starts"] == 9
+
+
+def test_all_pinned_fails_but_fixed_bound_is_allowed(monkeypatch):
+    def solve(*args, **kwargs):
+        return dict(alpha=6.5, alpha_at_bound=True, converged=True, k=10, cost=.01)
+
+    monkeypatch.setattr(ss, "_fit_one", solve)
+    monkeypatch.setattr(ss, "_tail_score", lambda *args: .01)
+    y = np.arange(1., 33.)
+    init = dict(SEED, alpha=6.5, local_search=False)
+    details = {}
+    result = WeightWatcher().fit_powerlaw(
+        y, plot=False, pl_package="silverstein", matrix_shape=(32, 32),
+        silverstein_init=init, silverstein_details=details)
+    assert result[-2] == "failed"
+    assert details["silverstein_alpha_at_bound"]
+    assert details["silverstein_n_valid_starts"] == 1
+    assert "alpha bound" in details["silverstein_error"]
+    assert ss.fit_silverstein(y, (32, 32), init=init, fix_alpha=True)["alpha"] == 6.5

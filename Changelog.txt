@@ -6,6 +6,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.3] - 2026-12-17
+
 ### Changed
 
 - [PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408) initializes Silverstein from the Slope-MP exponent, mixture weight, bulk mean and onset ratio. The new default fits the refined CDF from up to nine nearby starts and selects by conditional upper-decile KS. The standard WeightWatcher package remains `ww`.
@@ -16,6 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Silverstein reports the search center, the winning starting values, `silverstein_tail_ks` and `silverstein_tail_count`. The public `D` remains full-spectrum KS. Check `silverstein_alpha_spread` for sensitivity to the choice of starting point.
 - Use `silverstein_fix_alpha` and `silverstein_onset_l2` for controlled comparisons with a fixed exponent or a log-onset penalty.
+
+### Fixed
+
+- The installed `weightwatcher` command now runs the same entry point as `python -m weightwatcher`.
 
 ## [0.9.2] - 2026-12-16
 

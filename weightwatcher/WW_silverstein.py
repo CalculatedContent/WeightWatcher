@@ -1,10 +1,9 @@
 """Experimental Silverstein covariance-spectrum fit.
 
 Adapted from rg_optimizers experiments/power_law_fit/population_evt.py.
-H is a point mass plus a 40-midpoint-quantile approximation to an unbounded
-Pareto population tail. The forward map is the Silverstein companion
-Stieltjes equation, integrated via its log potential. No alpha=2 or ERG
-target is used. The population rank is only a proxy for an empirical ECS.
+H is a point mass plus a discretized Pareto population tail. The forward
+map is the Silverstein companion Stieltjes equation, integrated via its log potential. No alpha=2 or ERG
+target is used. Population mass does not identify the observed ECS.
 """
 import json
 import operator
@@ -198,6 +197,7 @@ def _fixed_cdf_residual_jax(q, x, c, alpha):
     return _cdf_residual_jax(jnp.concatenate((alpha.reshape(1), q)), x, c)
 
 
+_GRID_METHODS = ("full_ad", "full_ad_fine", "grid_only")
 _SEED_KEYS = ("alpha", "fraction", "scale", "onset_ratio")
 _LIMITS = {"alpha": (1.08, 6.5), "fraction": (.001, .999), "onset_ratio": (1., 20.)}
 
@@ -207,19 +207,19 @@ def validate_init(init):
     if init is None:
         return {}
     if isinstance(init, str):
-        if init == "full_ad":
+        if init in _GRID_METHODS:
             return {"method": init}
         try:
             init = json.loads(init)
         except ValueError as exc:
-            raise ValueError("Silverstein init must be 'full_ad' or a JSON object") from exc
+            raise ValueError("Silverstein init must be a named grid method or a JSON object") from exc
     if not isinstance(init, Mapping):
         raise ValueError("Silverstein init must be a mapping or JSON object")
     result = {}
     for key, value in init.items():
         if key == "method":
-            if not isinstance(value, str) or value != "full_ad":
-                raise ValueError("Silverstein init method must be 'full_ad'")
+            if not isinstance(value, str) or value not in _GRID_METHODS:
+                raise ValueError(f"Silverstein init method must be one of {_GRID_METHODS}")
             result[key] = value
             continue
         if key == "local_search":
@@ -429,22 +429,34 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     init="full_ad" uses one Pareto start selected by full-spectrum AD
     before rank filtering and after omit_top. The grid always runs on CPU.
     Set local_search in the mapping to override the default search behavior.
-    Each start minimizes the full CDF residual (optionally with log spacings).
-    Select by conditional KS on the same upper tenth, breaking ties by cost.
+    objective="ad" uses a CPU trust-region solve and ranks starts by dense
+    full-spectrum AD. Its default is a Slope-MP center and eight reproducible
+    perturbations. To refine a grid winner use "full_ad" or "full_ad_fine"
+    (adds a local grid). Use "grid_only" to score without local optimization.
+    For legacy objectives, minimize CDF residuals with optional log spacings.
+    These legacy fits select by upper-decile conditional KS, then cost.
     If the winning free exponent hits a bound, report the fit as unresolved.
     fix_alpha removes the exponent from the search and optimization.
     """
     overrides = validate_init(init)
     method = overrides.pop("method", None)
     search = overrides.pop("local_search", method is None)
-    if objective not in ("joint", "cdf"):
-        raise ValueError("Silverstein objective must be 'joint' or 'cdf'")
+    if objective not in ("joint", "cdf", "ad"):
+        raise ValueError("Silverstein objective must be 'joint', 'cdf' or 'ad'")
+    if method in ("full_ad_fine", "grid_only") and objective != "ad":
+        raise ValueError(f"{method} requires the Silverstein objective 'ad'")
+    if objective == "ad":
+        if backend not in ("cpu", "auto"):
+            raise ValueError("Silverstein objective 'ad' currently requires the CPU backend")
+        backend = "cpu"
     if not isinstance(fix_alpha, (bool, np.bool_)):
         raise ValueError("fix_alpha must be boolean")
     if (isinstance(onset_l2, (bool, np.bool_))
             or not isinstance(onset_l2, (int, float, np.integer, np.floating))
             or not np.isfinite(onset_l2) or onset_l2 < 0):
         raise ValueError("onset_l2 must be a finite nonnegative number")
+    if method == "grid_only" and (search or fix_alpha or onset_l2):
+        raise ValueError("grid_only cannot use local_search, fix_alpha or onset_l2")
     device = resolve_backend(backend)
     try:
         m, n = sorted(operator.index(d) for d in matrix_shape)
@@ -470,7 +482,7 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
         raise ValueError("Silverstein tail KS requires at least two strict exceedances")
 
     grid = {}
-    if method == "full_ad":
+    if method in _GRID_METHODS:
         source = method
         sample = np.sort(full)[:m - omit_top]
         raw, grid = _full_ad_seed(sample, len(sample) / n)
@@ -480,6 +492,10 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     lower = (1.08, .001, max(y[0] * .1, median * 1e-10), 1.)
     upper = (6.5, .999, y[-1] * 2, 20.)
     center = tuple(float(v) for v in np.clip(raw, lower, upper))
+    if objective == "ad":
+        from .WW_silverstein_ad import fit_ad
+        return fit_ad(y, n, omit_top, window, center, search, fix_alpha, onset_l2,
+                      source, raw, rank, grid)
     starts = list(_local_starts(center, lower, upper, fix_alpha)) if search else [center]
 
     fits = []

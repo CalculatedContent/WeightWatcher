@@ -3649,13 +3649,17 @@ class WeightWatcher:
            Both joint fits report old and new ERG gaps when enabled.
            The default MLE and the PyPI powerlaw backend are unchanged.
 
-        silverstein_init: 'full_ad', a mapping or a JSON object. Slope-MP supplies
+        silverstein_init: a named grid, mapping or JSON object. Slope-MP supplies
             missing alpha, fraction, scale (eigenvalue units) and onset_ratio.
             'full_ad' instead selects one start using a full-spectrum
             Anderson-Darling grid on CPU. Set local_search in a mapping
             to enable or disable nearby starts.
-        silverstein_objective: 'cdf' (default) or 'joint' (CDF plus log spacings).
-            Select the best valid start by conditional KS on the upper tenth.
+            For 'ad', 'full_ad_fine' adds a local grid before optimization
+            and 'grid_only' skips optimization.
+        silverstein_objective: 'ad' minimizes full-spectrum Anderson-Darling
+            on CPU with nine starts by default and dense final scoring.
+            'cdf' (default) and 'joint' (CDF plus log spacings) select by
+            conditional KS on the upper tenth.
         silverstein_fix_alpha: hold the initial exponent fixed while fitting
             the population fraction, scale and onset.
         silverstein_onset_l2: optional nonnegative penalty weight on log(onset/scale)
@@ -5399,7 +5403,13 @@ class WeightWatcher:
         if details is None:
             details = {}
         grid_keys = ('grid_ad', 'grid_null_ad', 'grid_null_model', 'grid_candidates')
-        if init and init.get('method') == 'full_ad':
+        ad_keys = ('ad', 'local_ad', 'winner', 'nfev', 'fine_grid_ad')
+        for key in ad_keys:
+            details.pop('silverstein_' + key, None)
+        if objective == 'ad':
+            details.update(silverstein_ad=np.nan, silverstein_local_ad=np.nan,
+                           silverstein_winner=-1, silverstein_nfev=0)
+        if init and init.get('method'):
             details.update(silverstein_grid_ad=np.nan, silverstein_grid_null_ad=np.nan,
                            silverstein_grid_null_model='', silverstein_grid_candidates=0)
         else:
@@ -5464,7 +5474,7 @@ class WeightWatcher:
                     'population_scale', 'population_onset', 'population_fraction',
                     'empirical_cutoff', 'q', 'cdf_ks', 'cdf_rmse', 'score'):
             details['silverstein_' + key] = row[key]
-        for key in grid_keys:
+        for key in grid_keys + ad_keys:
             if key in row:
                 details['silverstein_' + key] = row[key]
         details.update(silverstein_population_k=row['k'],

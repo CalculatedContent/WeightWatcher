@@ -213,7 +213,7 @@ print(details[["status", "alpha", "silverstein_alpha_center",
 
 #### How the fit starts
 
-Silverstein first calls Slope-MP once on the retained eigenvalues of each
+By default, Silverstein calls Slope-MP once on the retained eigenvalues of each
 matrix, after any `xmax` omission. Slope-MP supplies four initial estimates.
 The Silverstein solver refits them using the actual retained aspect ratio.
 It needs no singular vectors or extra SVD.
@@ -235,6 +235,43 @@ Each solve minimizes the full-spectrum CDF residual with a robust soft-L1
 loss. Use `silverstein_objective="joint"` to include log spacings. The
 default `"cdf"` grid concentrates more points in the bulk for aspect
 ratios of at least 0.1. Both objectives use 40 midpoint Pareto quantiles.
+
+#### Full-spectrum Anderson–Darling grid search
+
+On the development branch, select `silverstein_init="full_ad"` to start the
+Silverstein fit from the [full AD benchmark](https://github.com/CalculatedContent/rg_optimizers/blob/9503cc3998c04668955457349aa6d22733e95a0a/experiments/shakespeare_muon_silverstein_profile/grid/dyadic/starts/README.md).
+
+~~~python
+details = watcher.analyze(pl_package="silverstein", silverstein_init="full_ad",
+                          plot=False)
+print(details[["status", "silverstein_alpha_center", "alpha", "silverstein_grid_ad",
+               "silverstein_grid_null_model", "silverstein_grid_null_ad",
+               "silverstein_tail_ks", "D"]])
+~~~
+
+The grid scores 495 Pareto shapes, 36 two-atom shapes and one Marchenko–Pastur
+(MP) model at 25 median-matched scales each. It minimizes the normalized
+Anderson–Darling distance `A²/n` over the entire ordered spectrum after any
+`xmax` omission, including small modes that the local solver later removes.
+A nonpositive sample median prevents scale matching and fails the layer.
+
+The best Pareto candidate supplies one starting point. The existing CDF
+solver then refines all four parameters on the resolved spectrum. Compare
+`silverstein_alpha_center` with the refined `alpha`. A lower
+`silverstein_grid_null_ad` than `silverstein_grid_ad` means the best MP or
+two-atom model fit the grid data better. This comparison is descriptive.
+It neither vetoes the Pareto refinement nor supplies a p-value. A free
+exponent that reaches a bound still reports an unresolved fit.
+
+The grid runs on CPU in float64, even when `pl_backend` selects a device
+for refinement. Building the first 532 CDFs for an aspect ratio can take
+tens of seconds. Two aspect ratios are cached per process. Each layer
+scores all 13,300 candidates again in its own eigenvalue units.
+
+Use `init="full_ad"` with `fit_silverstein`. For nearby starts around
+the grid winner, pass `{"method": "full_ad", "local_search": True}` as
+the initialization argument. Numeric seed overrides and grid selection
+are mutually exclusive.
 
 #### Choosing a fit
 
@@ -292,7 +329,7 @@ reports an unresolved fit. The solver uses 52 bisections for float64
 and 34 for float32 to improve the accuracy of the forward CDF.
 Numerical precision cannot guarantee a unique population fit.
 
-- `silverstein_init_source` identifies Slope-MP, partial override or explicit input.
+- `silverstein_init_source` identifies Slope-MP, a partial override, explicit input or `full_ad`.
 - `silverstein_{alpha,fraction,scale,onset_ratio}_center` records the bounded
   center. The corresponding `_init` fields give the winning starting point
   before the solver moves free variables just inside its bounds.

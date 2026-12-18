@@ -6,6 +6,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `silverstein_init="full_ad"` selects one Pareto start by full-spectrum Anderson–Darling distance across a grid of population models and scales. The layer output includes the normalized AD scores for the Pareto and best competing null model, the null model name and the number of grid candidates. The default Slope-MP search, local CDF objective and conditional KS rule remain unchanged. See the [full AD example](./README.md#full-spectrum-andersondarling-grid-search).
+
 ### Changed
 
 - [PR #411](https://github.com/CalculatedContent/WeightWatcher/pull/411) excludes eigenvalues at or below 1e-12 times the retained maximum before Silverstein initialization, fitting and scoring. At least 20 resolved modes must remain. The fitted aspect ratio uses the resolved count divided by the larger matrix dimension. The original spectrum stays available for rank diagnostics.

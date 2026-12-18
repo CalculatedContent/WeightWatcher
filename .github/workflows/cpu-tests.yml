@@ -3,7 +3,7 @@ name: WeightWatcher CPU tests
 on:
   pull_request:
     paths:
-      - 'weightwatcher/WW_silverstein.py'
+      - 'weightwatcher/WW_silverstein*.py'
       - 'weightwatcher/WW_sharp_mp.py'
       - 'weightwatcher/WW_fit_backends.py'
       - 'weightwatcher/weightwatcher.py'

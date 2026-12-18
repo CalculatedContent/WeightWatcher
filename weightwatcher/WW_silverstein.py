@@ -9,6 +9,8 @@ target is used. The population rank is only a proxy for an empirical ECS.
 import json
 import operator
 from collections.abc import Mapping
+from functools import lru_cache
+from itertools import product
 from numbers import Real
 
 import numpy as np
@@ -17,7 +19,8 @@ from scipy.optimize import least_squares
 from .WW_fit_backends import DeviceResidual, resolve_backend
 
 
-def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False, bulk_points=None):
+def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False, bulk_points=None,
+             active_only=False):
     """Real boundary parameterization of the Silverstein equation.
 
     Solve c E[tau**2/|u-tau|**2]=1 for Im(u)>=0. Evaluate the imaginary
@@ -70,7 +73,23 @@ def _forward(tau, w, c, xp, jax=None, *, refine_bulk=False, bulk_points=None):
     # must resolve the forward CDF beyond the old 34-step bisection error.
     # In float32, 34 steps already reach the arithmetic precision limit.
     iterations = 52 if np.dtype(tau.dtype).itemsize >= 8 else 34
-    if jax is None:
+    if active_only:
+        # Dense CPU grid only. Inactive knots use the floor below, so skip
+        # their bisections and reuse one buffer for the active denominators.
+        lo, hi = floor[active], ceiling[active]
+        squared = np.square(dn[active])
+        tmp = np.empty_like(squared)
+        for _ in range(iterations):
+            mid = np.sqrt(lo) * np.sqrt(hi)
+            np.divide(mid[:, None], tau, out=tmp)
+            np.square(tmp, out=tmp)
+            np.add(squared, tmp, out=tmp)
+            np.maximum(tmp, tiny, out=tmp)
+            np.divide(w, tmp, out=tmp)
+            above = c * tmp.sum(axis=1) > 1
+            lo, hi = np.where(above, mid, lo), np.where(above, hi, mid)
+        floor[active], ceiling[active] = lo, hi
+    elif jax is None:
         for i in range(iterations):
             floor, ceiling = step(i, (floor, ceiling))
     else:
@@ -184,18 +203,25 @@ _LIMITS = {"alpha": (1.08, 6.5), "fraction": (.001, .999), "onset_ratio": (1., 2
 
 
 def validate_init(init):
-    """Parse an inline JSON object or mapping without touching the caller's data."""
+    """Parse a named method, inline JSON object or mapping without mutation."""
     if init is None:
         return {}
     if isinstance(init, str):
+        if init == "full_ad":
+            return {"method": init}
         try:
             init = json.loads(init)
         except ValueError as exc:
-            raise ValueError("Silverstein init must be a JSON object") from exc
+            raise ValueError("Silverstein init must be 'full_ad' or a JSON object") from exc
     if not isinstance(init, Mapping):
         raise ValueError("Silverstein init must be a mapping or JSON object")
     result = {}
     for key, value in init.items():
+        if key == "method":
+            if not isinstance(value, str) or value != "full_ad":
+                raise ValueError("Silverstein init method must be 'full_ad'")
+            result[key] = value
+            continue
         if key == "local_search":
             if not isinstance(value, (bool, np.bool_)):
                 raise ValueError("Silverstein init local_search must be boolean")
@@ -216,6 +242,8 @@ def validate_init(init):
             if not lo <= number <= hi:
                 raise ValueError(f"Silverstein init {key} must be in [{lo}, {hi}]")
         result[key] = number
+    if "method" in result and any(k in result for k in _SEED_KEYS):
+        raise ValueError("Silverstein full_ad cannot be combined with numeric seed overrides")
     return result
 
 
@@ -274,6 +302,71 @@ def _tail_quadrature():
 _LOG_QUANTILES, _MASSES = _tail_quadrature()
 
 
+# rg_optimizers #202, grid/dyadic/panel.py. Fractions are normalized
+# population masses, independent of the number of observed eigenvalues.
+_AD_ALPHAS = (1.1, 1.4, 1.65, 1.9, 2., 2.25, 2.5, 3., 4., 5., 6.5)
+_AD_FRACTIONS = tuple(k / 128 for k in (1, 3, 8, 16, 32, 48, 80, 112, 127))
+_AD_RATIOS = (1., 1.5, 3., 6., 20.)
+_AD_STEPS = np.array([.01, .02, .035, .05, .075, .1, .15, .2, .3, .5, .8, 1.6])
+_AD_SCALES = np.exp(np.r_[-_AD_STEPS[::-1], 0., _AD_STEPS])
+
+
+def _full_ad(cdf):
+    """Anderson-Darling A² / n on the entire ordered sample, along the last axis."""
+    n = cdf.shape[-1]
+    p = np.clip(cdf, 1e-12, 1. - 1e-12)
+    terms = (2 * np.arange(n) + 1) * (np.log(p) + np.log1p(-p[..., ::-1]))
+    return np.maximum(0., -1. - np.sum(terms, axis=-1) / n**2)
+
+
+@lru_cache(maxsize=2)
+def _ad_bank(aspect):
+    """Cache dimensionless CDFs for two aspect ratios, never layer data."""
+    bank = []
+
+    def add(model, alpha, fraction, ratio, tau, weights):
+        z, cdf, valid = _forward(tau, weights, aspect, np, refine_bulk=True,
+                                 bulk_points=2048, active_only=True)
+        median = np.interp(.5, cdf, z)
+        if not valid or not np.isfinite(median) or median <= 0:
+            raise ValueError(f"Invalid Silverstein full_ad grid CDF for aspect {aspect}")
+        bank.append((model, alpha, fraction, ratio, median, z, cdf))
+
+    for a, f, r in product(_AD_ALPHAS, _AD_FRACTIONS, _AD_RATIOS):
+        tau = np.r_[1., r * np.exp(_LOG_QUANTILES / (a - 1))]
+        add("pareto", a, f, r, tau, np.r_[1. - f, f * _MASSES])
+    for f, r in product(_AD_FRACTIONS, _AD_RATIOS[1:]):
+        add("two_atom", None, f, r, np.array([1., r]), np.array([1. - f, f]))
+    add("mp", None, 0., 1., np.ones(1), np.ones(1))
+    return tuple(bank)
+
+
+def _full_ad_seed(sample, aspect):
+    """Select the best Pareto seed and score the best competing null separately."""
+    median = np.median(sample)
+    if not np.isfinite(median) or median <= 0:
+        raise ValueError("Silverstein full_ad needs a positive finite sample median")
+    bank = _ad_bank(aspect)
+    best_ad = null_ad = np.inf
+    seed = null_model = None
+    for model, a, f, r, grid_median, z, cdf in bank:
+        scales = (median / grid_median) * _AD_SCALES
+        p = np.interp(sample / scales[:, None], z, cdf, left=0., right=1.)
+        scores = _full_ad(p)
+        i = np.argmin(scores)
+        # Strict comparison and increasing scales preserve the benchmark tie order.
+        if model == "pareto":
+            if scores[i] < best_ad:
+                best_ad = float(scores[i])
+                seed = (a, f, float(scales[i]), r)
+        elif scores[i] < null_ad:
+            null_ad, null_model = float(scores[i]), model
+    if seed is None or null_model is None:
+        raise ValueError("No finite Silverstein full_ad grid comparison")
+    return seed, dict(grid_ad=best_ad, grid_null_ad=null_ad, grid_null_model=null_model,
+                      grid_candidates=len(bank) * len(_AD_SCALES))
+
+
 def _conditional_ks(cdf):
     """Two-sided KS for the points strictly above the first (threshold) value."""
     if len(cdf) < 3 or 1. - cdf[0] <= np.finfo(float).eps:
@@ -326,21 +419,24 @@ def _rank_profile(eigenvalues, omit_top=0):
 
 def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
                     init=None, objective="cdf", fix_alpha=False, onset_l2=0.):
-    """Initialize a population fit from Slope-MP on the retained spectrum.
+    """Initialize a population fit from Slope-MP or the full AD grid.
 
     Filter modes at or below 1e-12 times the retained maximum before
-    initialization and fitting. Use resolved dimension / larger dimension
+    Slope-MP initialization and fitting. Use resolved dimension / larger dimension
     as the conditional aspect ratio. This is a reduced-rank approximation.
     The optional init mapping or JSON object overrides alpha, fraction, scale
     (in eigenvalue units) and onset_ratio. Supplying all four skips Slope-MP.
-    Set local_search to false inside init to solve from just the center.
+    init="full_ad" uses one Pareto start selected by full-spectrum AD
+    before rank filtering and after omit_top. The grid always runs on CPU.
+    Set local_search in the mapping to override the default search behavior.
     Each start minimizes the full CDF residual (optionally with log spacings).
     Select by conditional KS on the same upper tenth, breaking ties by cost.
     If the winning free exponent hits a bound, report the fit as unresolved.
     fix_alpha removes the exponent from the search and optimization.
     """
     overrides = validate_init(init)
-    search = overrides.pop("local_search", True)
+    method = overrides.pop("method", None)
+    search = overrides.pop("local_search", method is None)
     if objective not in ("joint", "cdf"):
         raise ValueError("Silverstein objective must be 'joint' or 'cdf'")
     if not isinstance(fix_alpha, (bool, np.bool_)):
@@ -365,18 +461,27 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
     y, rank = _rank_profile(full, omit_top)
     if len(y) < 20:
         raise ValueError("Silverstein requires at least 20 positive, resolved modes")
-    source, raw = _seed(y, n, backend, overrides, fix_alpha)
+
+    # Reject unusable tails before building any grid. Strict exceedances
+    # exclude ties at the threshold.
+    threshold = y[-1 - (len(y) + 9) // 10]
+    window = y[np.searchsorted(y, threshold, side="right") - 1:]
+    if len(window) < 3:
+        raise ValueError("Silverstein tail KS requires at least two strict exceedances")
+
+    grid = {}
+    if method == "full_ad":
+        source = method
+        sample = np.sort(full)[:m - omit_top]
+        raw, grid = _full_ad_seed(sample, len(sample) / n)
+    else:
+        source, raw = _seed(y, n, backend, overrides, fix_alpha)
     median = float(np.median(y))
     lower = (1.08, .001, max(y[0] * .1, median * 1e-10), 1.)
     upper = (6.5, .999, y[-1] * 2, 20.)
     center = tuple(float(v) for v in np.clip(raw, lower, upper))
     starts = list(_local_starts(center, lower, upper, fix_alpha)) if search else [center]
 
-    # Exclude threshold ties so that every observation is a strict exceedance.
-    threshold = y[-1 - (len(y) + 9) // 10]
-    window = y[np.searchsorted(y, threshold, side="right") - 1:]
-    if len(window) < 3:
-        raise ValueError("Silverstein tail KS requires at least two strict exceedances")
     fits = []
     for start in starts:
         try:
@@ -393,6 +498,7 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
                        n_starts=len(starts), n_valid_starts=len(fits),
                        tail_count=len(window) - 1)
     diagnostics.update(rank)
+    diagnostics.update(grid)
     diagnostics.update({key + "_center": value for key, value in zip(_SEED_KEYS, center)})
     if not fits:
         raise NoValidStarts(diagnostics)

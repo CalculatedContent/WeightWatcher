@@ -3649,9 +3649,11 @@ class WeightWatcher:
            Both joint fits report old and new ERG gaps when enabled.
            The default MLE and the PyPI powerlaw backend are unchanged.
 
-        silverstein_init: optional mapping or JSON object. Slope-MP supplies
+        silverstein_init: 'full_ad', a mapping or a JSON object. Slope-MP supplies
             missing alpha, fraction, scale (eigenvalue units) and onset_ratio.
-            Set local_search to false to run only the supplied center.
+            'full_ad' instead selects one start using a full-spectrum
+            Anderson-Darling grid on CPU. Set local_search in a mapping
+            to enable or disable nearby starts.
         silverstein_objective: 'cdf' (default) or 'joint' (CDF plus log spacings).
             Select the best valid start by conditional KS on the upper tenth.
         silverstein_fix_alpha: hold the initial exponent fixed while fitting
@@ -5396,6 +5398,13 @@ class WeightWatcher:
 
         if details is None:
             details = {}
+        grid_keys = ('grid_ad', 'grid_null_ad', 'grid_null_model', 'grid_candidates')
+        if init and init.get('method') == 'full_ad':
+            details.update(silverstein_grid_ad=np.nan, silverstein_grid_null_ad=np.nan,
+                           silverstein_grid_null_model='', silverstein_grid_candidates=0)
+        else:
+            for key in grid_keys:
+                details.pop('silverstein_' + key, None)
         details.update({
             'silverstein_converged': False, 'silverstein_error': '',
             'silverstein_objective': objective,
@@ -5455,6 +5464,9 @@ class WeightWatcher:
                     'population_scale', 'population_onset', 'population_fraction',
                     'empirical_cutoff', 'q', 'cdf_ks', 'cdf_rmse', 'score'):
             details['silverstein_' + key] = row[key]
+        for key in grid_keys:
+            if key in row:
+                details['silverstein_' + key] = row[key]
         details.update(silverstein_population_k=row['k'],
                        pl_backend_used=row['fit_backend'],
                        pl_fit_precision=row['fit_precision'])

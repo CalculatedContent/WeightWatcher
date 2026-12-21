@@ -10,136 +10,201 @@
 
 [![WeightWatcher Logo](./img/WW-logo-long.jpg)](https://weightwatcher.ai)
 
+**WeightWatcher** compares neural network layers and detects correlation traps
+using only model weights. No training or test data is required.
 
+[Install](#installation) · [Run an example](#usage) · [Inspect traps](#correlation-traps) · [More examples](https://github.com/CalculatedContent/WeightWatcher-examples)
 
-**WeightWatcher** (WW) is an open-source, diagnostic tool for analyzing Deep Neural Networks (DNN), without needing access to training or even test data.  It is based on theoretical research into Why Deep Learning Works, based on our Theory of Heavy-Tailed Self-Regularization (HT-SR).  It uses ideas from Random Matrix Theory (RMT), Statistical Mechanics, and Strongly Correlated Systems.
-
-It can be used to:
-
-- analyze pre/trained pyTorch, Keras, DNN models (Conv2D and Dense layers)
-- monitor models, and the model layers, to see if they are over-trained or over-parameterized
-- predict test accuracies across different models, with or without training data
-- detect potential problems when compressing or fine-tuning pretrained models
-- layer warning labels: over-trained; under-trained
-
+<details>
+<summary>Version and documentation links</summary>
 
 **WeightWatcher 0.9.3** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
 
-## Quick Links
-
-- Please see [our latest talk from Cohere for AI](https://www.youtube.com/watch?v=NXqO4nDNIwo)
-
-- Join the [Discord Server](https://discord.gg/uVVsEAcfyF) 
-
-- For a deeper dive into the theory,
-  - Dr. Martin's [invited talk at NeurIPS 2023](https://youtu.be/xEuBwBj_Ov4)
-  - the deep theory [SETOL monograph] (https://arxiv.org/abs/2507.17912)
-  - the most recent [Grokking paper] (https://arxiv.org/abs/2506.04434)
-
-- and some of the most recent Podcasts:
-
-  - [Practical AI](https://changelog.com/practicalai/194)
-  - [The Prompt Desk](https://smartlink.ausha.co/the-prompt-desk/data-free-quality-analysis-of-deep-neural-nets-with-charles-h-martin)
-  - [The TWIML AI Podcast with Sam Charrington](https://www.youtube.com/watch?v=pxPCKR6ED4s)
-
-- More details and demos can be found on the [Calculated Content Blog](https://calculatedcontent.com/) and
-- and on the open-souce landing page [weightwatcher.ai] (https://weightwatcher.ai)
-
-And in the notebooks provided in the [WeightWatcher-examples github repo](https://github.com/CalculatedContent/WeightWatcher-examples) 
-(the examples folder here is quite old )
-
-If you have some models you would like to analyze and get feedback on, check out  [WeightWatcher-Pro](https://weightwatcher-ai.com).  It's currently in beta and free.
-
-## Installation
-
-Install the latest published package from PyPI.
-
-```sh
-python -m pip install weightwatcher
-```
-
-The Silverstein examples use the `silverstein_init` API introduced in 0.9.3.
-To install the development version from GitHub, run the following commands.
-
-```sh
-git clone https://github.com/CalculatedContent/WeightWatcher.git
-cd WeightWatcher
-python -m pip install .
-python -c "import weightwatcher as ww; print(ww.__version__)"
-```
-
-If you already have a checkout, update it to the latest `master` before installing.
-Optional JAX is required for `pl_backend="jax_cpu"`, `"gpu"`, or `"tpu"`;
-install an appropriate JAX runtime separately for the selected device.
-
-```sh
-python -c "import weightwatcher as ww; print(ww.__version__)"
-```
-
-## Usage
-
-```python
-import weightwatcher as ww
-import torchvision.models as models
-
-model = models.vgg19_bn(weights="DEFAULT")
-watcher = ww.WeightWatcher(model=model)
-details = watcher.analyze()
-summary = watcher.get_summary(details)
-```
-
-`analyze()` returns a pandas DataFrame with one row per analyzed layer. Use `plot=True` to generate plots.
-
-![Sample Details Dataframe](./img/sample-ww-details.png)
-
-`get_summary(details)` returns a dictionary of averages across layers.
-
-```python
-    {'log_norm': 2.11,      'alpha': 3.06,
-      'alpha_weighted': 2.78,
-      'log_alpha_norm': 3.21,
-      'log_spectral_norm': 0.89,
-      'stable_rank': 20.90}
-```
+</details>
 
 <a id="analysis-options-in-092"></a>
 
 ## Analysis options
 
-The default estimator is still `pl_package="ww"`, the WeightWatcher
-maximum likelihood fit. You can enable each diagnostic independently.
+Combine options in one call, such as `watcher.analyze(traps=True, ERG=True)`.
+Choose one `pl_package` per call.
 
-| Goal | Option or method | Results |
-| --- | --- | --- |
-| [Count correlation traps](#correlation-traps) | `analyze(traps=True)` | `num_traps`, `rand_distance`, `max_rand_eval` |
-| [Fit an effective MP bulk + Pareto tail](#sharp-mp) | `analyze(pl_package="sharp_mp")` | Empirical tail `alpha`, `xmin`, fit diagnostics |
-| [Fit a correlated covariance population](#silverstein-experimental) | `analyze(pl_package="silverstein")` | *Population* `alpha`, `silverstein_alpha_spread`, conditional tail KS and full-spectrum KS |
-| [Measure the ERG gap](#erg-gap) | `analyze(ERG=True)` or `analyze(detX=True)` | `num_ERG_spikes` and signed `ERG_gap` |
-| [Compare left and right singular vectors](#paired-singular-vectors-and-entropy) | `analyze(vectors=True)` or `analyze_vectors()` | Layer summaries or one row per mode |
-| [Inspect an individual expert](#mixture-of-experts-checkpoints) | `include_moe_experts=True` in `describe()` and `analyze()` | Named, read-only expert projections |
-| [Choose the SVD backend](#svd-backends) | `svd_method="fast"` or `"accurate"` | Automatic device selection or CPU solvers |
+| Option | What you get |
+| --- | --- |
+| `traps=True` | [Correlation traps](#correlation-traps) per layer (`num_traps`) |
+| `pl_package="ww"` | [Default MLE](#power-law-fits) for `alpha` and `xmin` |
+| `pl_package="sharp_mp"` | [Slope-MP](#slope-mp) fit of the bulk and tail together |
+| `mp_fit=True` | [MP fit](#fit-the-mp-bulk-separately) and `num_spikes` before shuffling |
+| `ERG=True` | [Trace-log crossing](#erg-gap) and `ERG_gap` |
+| `plot=True` | [Plots](#plotting-the-spectrum) of each layer’s spectrum and fit |
+| `layers=[...]` | [Selected layers](#filtering) by ID, name or type |
+| `vectors=True` | [Singular vector entropy and localization](#paired-singular-vectors-and-entropy) |
+| `pl_package="silverstein"` | [Silverstein population fit](#silverstein-experimental) (experimental) |
+| `include_moe_experts=True` | [Individual experts](#mixture-of-experts-checkpoints) in MoE checkpoints |
 
-The following examples use the `watcher` from [Usage](#usage).
-`describe()` lists layers without fitting their spectra. Both `describe()`
-and `analyze()` default to `min_evals=8` and `max_evals=15000`.
-Pass `layers` to select layer IDs, names or layer types.
+[LoRA adapters](#peft-and-lora-models) · [SVD backends](#svd-backends) · [CPU, GPU and TPU fitting](#cpu-gpu-and-tpu-spectral-fitting) · [Changelog](./Changelog.txt)
+
+## Installation
+
+```sh
+python -m pip install weightwatcher
+```
+
+Install the framework your model uses. WeightWatcher runs on CPU.
+
+## Usage
+
+Start with a trained model loaded as `model`.
+
+```python
+import weightwatcher as ww
+
+watcher = ww.WeightWatcher(model=model)
+details = watcher.analyze(traps=True)
+cols = ["layer_id", "name", "alpha", "num_traps"]
+print(details[cols].round(3))
+```
+
+The pandas DataFrame has one row per analyzed layer. For this example, we
+trained a small network on handwritten digits, then set one weight in `fc2` to 5.0.
+
+| layer_id | name | alpha | num_traps |
+| ---: | :--- | ---: | ---: |
+| 1 | fc1 | 2.659 | 0 |
+| 2 | **fc2** | 2.265 | **1** |
+| 3 | fc3 | 2.389 | 0 |
+| 4 | fc4 | 3.432 | 0 |
+
+Only **fc2** shows a trap. All four layers had zero traps before the change.
+
+<details>
+<summary>Try a pretrained model with Torchvision</summary>
+
+Install PyTorch and Torchvision first. The first run downloads the pretrained weights.
+
+```python
+import torchvision.models as models
+import weightwatcher as ww
+
+model = models.vgg19_bn(weights="DEFAULT")
+watcher = ww.WeightWatcher(model=model)
+details = watcher.analyze(traps=True)
+cols = ["layer_id", "name", "alpha", "num_traps"]
+print(details[cols].round(3))
+print(watcher.get_summary(details))
+```
+
+</details>
+
+### Correlation traps
+
+A correlation trap is a spike above the fitted bulk edge after shuffling a
+layer’s weights. Use `num_traps` to find layers worth inspecting.
+
+```python
+flagged = details[details["num_traps"] > 0]
+print(flagged[["layer_id", "name", "num_traps"]])
+```
+
+For one row per candidate, run `watcher.analyze_traps(return_artifacts=False)`.
+The [correlation trap guide](./docs_trap_features.md) shows how to inspect
+individual traps and reuse a permutation.
+
+<details>
+<summary>How WeightWatcher counts traps</summary>
+
+`traps=True` and `randomize=True` enable the same analysis. Both default to
+`False`. Enabling both runs it once. Older code can still read the same count
+from `rand_num_spikes`. The separate `num_spikes` column from `mp_fit=True`
+counts spikes in the original spectrum.
+
+For fewer than 100 components, the randomized bulk fit pools five shuffles.
+The distance metrics use the first shuffle. The per-trap analysis uses one
+permutation, so its count can differ.
+
+```python
+trap_df = watcher.analyze_traps(
+    layers=[ww.LAYER_TYPE.DENSE], rng=123, return_artifacts=False,
+    trap_burden=True, trap_burden_mode="full", plot=False,
+)
+```
+
+</details>
+
+<details>
+<summary>Trap variance burden and example spectra</summary>
+
+#### Trap variance burden
+
+Use `trap_burden_mode="full"` to compare unpermuted trap vectors with the
+original weight matrix’s singular vectors. The default `"fast"` mode reuses
+the permuted basis and samples bulk modes. Its overlap values describe the
+permuted basis only.
+
+The `trap_burden_variant` option selects the score reported in
+`trap_variance_burden`.
+
+| Score | Formula |
+| --- | --- |
+| `trap_variance_burden_old` (PR #359) | `trap_delta^2 * trap_q * trap_top_sector_overlap^2` |
+| `trap_variance_burden_ipr` | `spectral_excess_abs * ipr_lift_excess_pos * ov_lam_weighted_var` |
+| `trap_variance_burden_top5` | `spectral_excess_abs * log1p_top_5_lift * ov_rank_mean` |
+
+- `spectral_excess_abs` measures trap strength above the MP bulk edge.
+- `ipr_lift_excess_pos` measures localization relative to bulk modes.
+- `top_5_lift` measures concentration of the trap matrix relative to bulk modes.
+- `ov_lam_weighted_var` measures how broadly the trap overlaps eigenvalue scales of `X = W^T W`.
+- `ov_rank_mean` measures where the trap lives in the eigenbasis rank ordering of `X`.
+
+In panel (b), the orange eigenvalue sits beyond the red bulk of the
+shuffled spectrum. This is the correlation trap. Compare it with panel (a).
+
+![Panel (b) shows an isolated spike beyond the shuffled bulk.](./img/correlation_trap.jpeg)
+
+To apply the SVD sharpness transform, use `watcher.SVDSharpness(model=model)`
+on a copy of the model.
+
+</details>
+
+### Filtering
+
+Use `describe()` to list layers without fitting their spectra. Both
+`describe()` and `analyze()` default to `min_evals=8` and `max_evals=15000`.
 
 ```python
 dense = [ww.LAYER_TYPE.DENSE]
 print(watcher.describe(layers=dense)[["layer_id", "name", "M", "N"]])
-
-details = watcher.analyze(
-    layers=dense, pl_package="sharp_mp", ERG=True, traps=True, plot=False
-)
-print(details[["layer_id", "status", "alpha", "xmin", "num_pl_spikes",
-               "num_ERG_spikes", "ERG_gap", "num_traps"]])
 ```
 
-### Sharp MP
+To combine Slope-MP with trap counts and the ERG gap, select dense layers
+with at least 12 eigenvalues and check the fit status.
 
-The experimental `pl_package="sharp_mp"` estimator fits a Marchenko–Pastur
-(MP) bulk and a Pareto tail to the same spectrum. It estimates the bulk
-mean, effective aspect ratio, tail weight, onset and exponent jointly.
+```python
+fits = watcher.analyze(
+    layers=dense, min_evals=12, pl_package="sharp_mp", ERG=True, traps=True
+)
+print(fits[["layer_id", "status", "alpha", "xmin", "num_traps", "ERG_gap"]])
+```
+
+## Power-law fits
+
+The default estimator (`pl_package="ww"`) locates the start of the power-law
+tail (`xmin`) and estimates its exponent (`alpha`) by maximum likelihood.
+Use `watcher.get_summary(details)` for averages across layers.
+
+<a id="sharp-mp"></a>
+
+### Slope-MP
+
+The experimental `pl_package="sharp_mp"` option fits a Marchenko–Pastur (MP) bulk
+and a Pareto tail together. Use it on a complete 2-D matrix spectrum.
+Where the two overlap, a mode above `xmin` can still belong to the bulk.
+
+<details>
+<summary>Slope-MP output columns, fit requirements and diagnostics</summary>
+
+The experimental fit estimates the bulk mean, effective aspect ratio,
+tail weight, onset and exponent jointly.
 The survival-slope fit leaves $\alpha$ free. It uses the objective from
 the research implementation in `rg_optimizers` at commit
 `214f973dbe8a2e0b9d0c2cd7512dfccce3ef3d67`.
@@ -154,8 +219,7 @@ the research implementation in `rg_optimizers` at commit
 | `D` | Conditional Kolmogorov–Smirnov distance for the posterior-selected tail. Smaller values indicate a closer fit. |
 | `sharp_mp_converged`, `sharp_mp_alpha_at_bound` | Whether the optimizer converged and whether the exponent reached a fit bound |
 
-Where the bulk and tail overlap, some eigenvalues above `xmin` can have
-a low posterior tail probability. This is why the three counts can differ.
+The three counts can differ where the bulk and tail overlap.
 A bootstrap p-value requires a separate calculation. The MLE
 standard error formula does not apply, so `sigma` is NaN.
 
@@ -167,20 +231,28 @@ at least two posterior-selected modes. If a layer fails, `status` is
 `"failed"`, `alpha` is −1 and `sharp_mp_error` explains why. `get_summary()` excludes
 failed fits from exponent averages. WeightWatcher never substitutes an MLE fit.
 
-Sharp MP does not support pooled or partial spectra, fixed onset,
+Slope-MP does not support pooled or partial spectra, fixed onset,
 `xmax="force"`, automatic finger clipping, sampling, inverse or intra-layer
 spectra, or truncated power laws. For a precomputed spectrum of squared
 singular values, use
 `watcher.fit_powerlaw(evals, pl_package="sharp_mp", matrix_shape=(M, N), plot=False)`.
 
+</details>
+
 ### ERG gap
 
-Enable `ERG=True` or `detX=True` to compute the trace-log crossing.
-Sharp MP uses $g=x_{\min}\exp(1/(\alpha-1))$, which equals $e\,x_{\min}$
-at $\alpha=2$. The default MLE estimators keep their Frobenius normalization.
-For Sharp MP and Silverstein, both the old and new rank gaps are reported.
+`ERG=True` (also `detX=True`) reports the rank of the trace-log crossing
+in `num_ERG_spikes`. The signed `ERG_gap` compares that rank with the
+number of retained modes.
 
-Sharp MP scans the full spectrum in descending order, retaining eigenvalues
+<details>
+<summary>Normalization, crossing rule and worked example</summary>
+
+Slope-MP uses $g=x_{\min}\exp(1/(\alpha-1))$, which equals $e\,x_{\min}$
+at $\alpha=2$. The default MLE estimators keep their Frobenius normalization.
+For Slope-MP and Silverstein, both the old and new rank gaps are reported.
+
+Slope-MP scans the full spectrum in descending order, retaining eigenvalues
 above $10^{-12}\lambda_{\max}$. At each rank it computes
 $T(r)=\sum_{i=1}^{r}(\log\lambda_i-\log g)$.
 The first crossing from a nonnegative sum to a negative sum gives
@@ -199,10 +271,16 @@ gives NaN for the rank, gap and cutoffs. `sharp_mp_erg_log_scale` records
 $\log g$. `detX_val` is the crossing eigenvalue in its original units and
 `detX_val_unrescaled` is that eigenvalue divided by $g$.
 
+</details>
+
 ### Silverstein (experimental)
 
-Select `pl_package="silverstein"` to fit a population covariance model. The
-standard WeightWatcher estimator remains `pl_package="ww"`.
+`pl_package="silverstein"` estimates a population exponent from the
+observed spectrum. The default search starts from Slope-MP. Check `status`
+and `silverstein_alpha_spread` to see whether different starts agree.
+
+<details>
+<summary>Silverstein initialization, grid search, examples and diagnostics</summary>
 
 ~~~python
 details = watcher.analyze(pl_package="silverstein", ERG=True, plot=False)
@@ -397,13 +475,20 @@ This is a provisional diagnostic, not a derived Silverstein-specific ERG law.
 `ERG_gap_new_empirical_cutoff` also reports sensitivity to using the empirical
 rank cutoff instead. Missing new-formula crossings return NaN.
 
+</details>
+
+## Model and device options
+
 ### CPU, GPU and TPU spectral fitting
 
 Both `sharp_mp` and `silverstein` accept
 `pl_backend="cpu"` (default), `"gpu"`, `"tpu"`, `"auto"`, and
-`"jax_cpu"` (JAX CPU parity/testing). The existing NumPy/SciPy slope
-reference is unchanged. GPU/TPU require a compatible optional JAX runtime
-installed for the appropriate platform. JAX compiles the residual and
+`"jax_cpu"` (for testing). GPU and TPU fits require a compatible JAX runtime.
+
+<details>
+<summary>Device selection, precision and testing</summary>
+
+JAX compiles the residual and
 batches numerical Jacobian evaluations on the chosen device. The bounded
 SciPy trust-region solver, final diagnostics and reporting remain on the
 host. Compilation and transfer overhead can dominate small spectra.
@@ -427,7 +512,12 @@ To require native hardware instead of skipping unavailable-device tests, run
 `WW_REQUIRE_PL_BACKEND=gpu pytest -q tests/test_joint_fit_backends.py`
 (or `tpu`). There is no silent CPU fallback for those tests.
 
+</details>
+
 ### Paired singular vectors and entropy
+
+<details>
+<summary>Analyze paired singular vectors by layer or by mode</summary>
 
 `analyze_vectors()` returns one row per singular mode. `analyze(vectors=True)`
 reports layer summaries. Both measure histogram entropy in nats, localization
@@ -459,7 +549,12 @@ at or above `xmin`, so its size can differ from the posterior count used
 for ERG. A failed fit or `analyze_vectors(fit_tail=False)` leaves modes
 unclassified.
 
+</details>
+
 ### Mixture-of-experts checkpoints
+
+<details>
+<summary>List and select individual experts in a safetensors checkpoint</summary>
 
 Pass `include_moe_experts=True` to both calls for an ERGO-style safetensors
 directory. `describe()` reads expert shapes from metadata. Select an expert
@@ -482,7 +577,12 @@ Packed `up_proj` and `down_proj` matrices use zero-based expert numbers.
 matrix keep their checkpoint names. Enabling experts preserves ordinary
 layer IDs across shards, including checkpoints without an index.
 
+</details>
+
 ### SVD backends
+
+<details>
+<summary>Choose an SVD solver with svd_method</summary>
 
 The default `svd_method="fast"` selects CUDA first, then a local TPU if
 the optional `torch_tpu` package registers one, then CPU. Install the
@@ -495,94 +595,85 @@ The deprecated `conv2d_fft=True` path discards the imaginary part of FFT
 coefficients before computing the spectrum. This can change the eigenvalues.
 Paired vector analysis requires 2-D matrices.
 
-## PEFT / LORA models  (experimental)
-To analyze an PEFT / LORA fine-tuned model, specify the peft option.
+</details>
 
- - peft = True:  Forms the BA low rank matric and analyzes the delta layers, with 'lora_BA" tag in name
- 
-   ```details = watcher.analyze(peft='peft_only')```
+<a id="peft--lora-models--experimental"></a>
 
- - peft = 'with_base':  Analyes the base_model, the delta, and the combined layer weight matrices.  
- 
-   ```details = watcher.analyze(peft=True)```
-   
+### PEFT and LoRA models
 
-The base_model and fine-tuned model must have the same layer names.  And weightwatcher will ignore layers that do not share the same name.
-Also,at this point, biases are not considered.  Finally, both models should be stored in the same format (i.e safetensors)
+<details>
+<summary>Inspect a low-rank adapter or include its base layer (experimental)</summary>
 
-Note: If you want to select by layer_ids, you must first run describe(peft=False), and then select *both* the lora_A and lora_B layers
+Use `watcher.analyze(peft=True)` for the LoRA update `BA`. WeightWatcher
+labels these layers with `lora_BA`. Use `watcher.analyze(peft="with_base")`
+to include the base and combined weights when the base layer is available.
+
+Keep the layer names and checkpoint formats aligned. WeightWatcher skips
+unmatched layers and ignores biases in this comparison. To select by ID,
+call `watcher.describe(peft=False)` and include both `lora_A` and `lora_B`.
 
 #### Usage: Base Model
-![Usage: Base Model](./img/ww0.7.4.jpeg)
 
+![Base model and adapter example](./img/ww0.7.4.jpeg)
 
-## Plotting and Fitting the Empirical Spectral Density (ESD)
+</details>
 
-WW creates plots for each layer weight matrix to observe how well the power law fits work
+<a id="plotting-and-fitting-the-empirical-spectral-density-esd"></a>
+
+## Plotting the spectrum
 
 ```python
 details = watcher.analyze(plot=True)
 ```
 
-For each layer, WeightWatcher plots the ESD--a histogram of the eigenvalues of the layer correlation matrix **X=W<sup>T</sup>W**.  It then fits the tail of ESD to a (Truncated) Power Law, and plots these fits on different axes. The summary metrics (above) characterize the Shape and Scale of each ESD.  Here's an example:
-
-<img src="./img/ESD-plots.png" width='800px'  height='auto' />
-
-Generally speaking, the ESDs in the best layers, in the best DNNs can be fit to a Power Law (PL), with PL exponents `alpha` closer to `2.0`.
-Visually, the ESD looks like a straight line on a log-log plot (above left).
-
-## Generalization Metrics
+Each plot shows the empirical spectral density (ESD) of the correlation
+matrix $X=W^\top W$ and the fitted tail. Inspect where the fit begins
+and how many eigenvalues it covers before interpreting `alpha`.
 
 <details>
-  <summary>
-The goal of the WeightWatcher project is find generalization metrics that most accurately reflect observed test accuracies, across many different models and architectures, for pre-trained models and models undergoing training.
-	  
-</summary>
-	
+<summary>Example spectra and first-time checks</summary>
 
-[Our HTSR theory](https://jmlr.org/papers/volume22/20-410/20-410.pdf) says that well trained, well correlated layers should be signficantly different from the MP (Marchenko-Pastur) random bulk, and specifically to be heavy tailed. There are different layer metrics in WeightWatcher for this, including:
+![Example layer spectra and power-law fits](./img/ESD-plots.png)
 
-- `rand_distance` : the  distance in distribution from the randomized layer
-- `alpha` : the slope of the tail of the ESD, on a log-log scale
-- `alpha-hat` or `alpha_weighted` : a scale-adjusted form of `alpha` (similar to the alpha-shatten-Norm)
-- `stable_rank` : a norm-adjusted measure of the scale of the ESD
-- `num_spikes` : the number of spikes outside the MP bulk region
-- `max_rand_eval` : scale of the random noise etc
+### Tips for First Time Users
 
-All of these attempt to measure how on-random and/or non-heavy-tailed the layer ESDs are.  
+Start with a trained model. Check for a broad tail and a plausible cutoff.
+A very large `alpha` can arise when a fit covers only a few extreme values.
+Compare the linear and log-log plots to see whether one power law describes
+the tail or whether the spectrum has several peaks.
 
+</details>
 
-#### Scale Metrics 
+### Fit the MP bulk separately
 
-- log Frobenius norm :  <img src="https://render.githubusercontent.com/render/math?math=\log_{10}\Vert\mathbf{W}\Vert^{2}_{F}">
-- `log_spectral_norm` :   <img src="https://render.githubusercontent.com/render/math?math=\log_{10}\lambda_{max}=\log_{10}\Vert\mathbf{W}\Vert^{2}_{\infty}">
+`mp_fit=True` fits the bulk of the original spectrum. To compare it with
+the shuffled spectrum, enable both options in the same call.
 
-- `stable_rank` :  <img src="https://render.githubusercontent.com/render/math?math=R_{stable}=\Vert\mathbf{W}\Vert^{2}_{F}/\Vert\mathbf{W}\Vert^{2}_{\infty}">
-- `mp_softrank` :  <img src="https://render.githubusercontent.com/render/math?math=R_{MP}=\lambda_{MP}/\lambda_{max}">
- 
-#### Shape Metrics
+```python
+details = watcher.analyze(mp_fit=True, traps=True)
+print(details[["layer_id", "num_spikes", "num_traps"]])
+```
 
- - `alpha` : <img src="https://render.githubusercontent.com/render/math?math=\alpha"> Power Law (PL) exponent 
- - (Truncated) PL quality of fit `D` : <img src="https://render.githubusercontent.com/render/math?math=\D"> (the Kolmogorov Smirnov Distance metric)
+## Generalization metrics
 
+WeightWatcher draws on [heavy-tailed self-regularization](https://jmlr.org/papers/volume22/20-410/20-410.pdf).
+Compare related models or checkpoints using layer-level metrics and their averages.
 
+<details>
+<summary>Shape, scale and correlation metrics</summary>
 
+| Column | Meaning |
+| --- | --- |
+| `alpha`, `xmin` | Fitted exponent and tail cutoff for the default power-law fit |
+| `D` | Kolmogorov–Smirnov distance for the fit |
+| `alpha_weighted` | $\alpha\log_{10}\lambda_{\max}$ |
+| `log_norm` | Base-10 logarithm of the squared Frobenius norm |
+| `log_spectral_norm` | $\log_{10}\lambda_{\max}$ |
+| `stable_rank` | Squared Frobenius norm divided by the squared spectral norm |
+| `mp_softrank` | Ratio of the fitted MP upper edge to the largest eigenvalue |
+| `M`, `N` | Smaller and larger matrix dimensions |
 
-(advanced usage)
- - TPL : (alpha and Lambda) Truncated Power Law Fit
- - E_TPL : (alpha and Lambda) Extended Truncated Power Law Fit
-
-
- 
-#### Scale-adjusted Shape Metrics
-
-- `alpha_weighted` :  <img src="https://render.githubusercontent.com/render/math?math=\hat{\alpha}=\alpha\log_{10}\lambda_{max}">
-- `log_alpha_norm` : (Shatten norm): <img src="https://render.githubusercontent.com/render/math?math=\log_{10}\Vert\mathbf{X}\Vert^{\alpha}_{\alpha}">
-
-#### Direct Correlation Metrics
-
-With `traps=True` or `randomize=True`, WeightWatcher compares the observed
-spectrum to a shuffled spectrum from the same layer.
+With `traps=True`, WeightWatcher also compares the observed and shuffled spectra.
 
 - `rand_distance` measures the Jensen–Shannon distance between the spectra.
 - `ww_maxdist` subtracts the shuffled maximum eigenvalue from the observed maximum.
@@ -590,200 +681,59 @@ spectrum to a shuffled spectrum from the same layer.
 
 The [original experiments](https://calculatedcontent.com/2021/10/17/fantastic-measures-of-generalization-that-actually-work-part-1/) describe this approach.
 
-#### Misc Details
-
-- `N, M` :  Matrix or Tensor Slice Dimensions
-- `num_spikes` :  number of spikes outside the bulk region of the ESD, when fit to an MP distribution
-- `num_traps` (also reported as `rand_num_spikes`) counts correlation traps.
-- `max_rand_eval` : scale of the random noise in the layer
-
-
-#### Summary Statistics: 
-The layer metrics are averaged in the **summary** statistics:
-
-Get the average metrics, as a `summary` (dict), from the given (or current) `details` dataframe
+#### Summary statistics
 
 ```python
-details = watcher.analyze(model=model)
 summary = watcher.get_summary(details)
 ```
-or just
-```python
-summary = watcher.get_summary()
-```
 
-The summary statistics can be used to gauge the test error of a series of pre/trained models, without needing access to training or test data.
-
-- average `alpha` can be used to compare one or more DNN models with different hyperparemeter settings **&theta;**, when depth is not a driving factor (i.e transformer models)
-- average `log_spectral_norm` is useful to compare models of different depths **L** at a coarse grain level
-- average `alpha_weighted` and `log_alpha_norm` are suitable for DNNs of differing hyperparemeters **&theta;** and depths **L** simultaneously. (i.e CV models like VGG and ResNet)
-
+Use `watcher.get_summary()` for the most recent analysis. Compare
+`alpha` across models of similar depth. For models of different depths,
+inspect scale metrics and `alpha_weighted` as well.
 
 #### Predicting the Generalization Error
 
-
-WeightWatcher (WW) can be used to compare the test error for a series of models, trained on the similar dataset, but with different hyperparameters **&theta;**, or even different but related architectures.  
-	
-Our Theory of HT-SR predicts that models with smaller PL exponents `alpha`, on average, correspond to models that generalize better.
-
-Here is an example of the `alpha_weighted` capacity metric for all the current pretrained VGG models.
+The plot compares pretrained VGG models using `alpha_weighted` computed
+from the weights alone.
 
 <img src="https://github.com/CalculatedContent/PredictingTestAccuracies/blob/master/img/vgg-w_alphas.png" width='600px' height='auto' />
 
-Notice: we *did not peek* at the ImageNet test data to build this plot.
-	
-This can be reproduced with the Examples Notebooks for [VGG](https://github.com/CalculatedContent/WeightWatcher/blob/master/examples/WW-VGG.ipynb) and also for [ResNet](https://github.com/CalculatedContent/WeightWatcher/blob/master/examples/WW-ResNet.ipynb)
+See the [VGG](./examples/WW-VGG.ipynb) and [ResNet](./examples/WW-ResNet.ipynb) notebooks.
 
 </details>
 
-## Detecting signs of Over-Fitting and Under-Fitting
+<a id="detecting-signs-of-over-fitting-and-under-fitting"></a>
 
-WeightWatcher can help you detect the signatures of over-fitting and under-fitting in specific layers of a pre/trained Deep Neural Networks.
-
-WeightWatcher will analyze your model, layer-by-layer, and show you where these kind of problems may be lurking.
-
-### Correlation Traps
-
-Use `traps=True` for a count per layer. It aliases `randomize=True`.
-Both default to `False`. Enabling both runs the randomized analysis once.
-
-```python
-details = watcher.analyze(traps=True, plot=False)
-print(details[["layer_id", "num_traps", "rand_distance", "max_rand_eval"]])
-```
-
-`num_traps` counts spikes in the randomized spectrum and matches
-`rand_num_spikes`. For fewer than 100 components the randomized MP fit
-pools five shuffles. The distance metrics use the first shuffle.
-
-Use `analyze_traps()` for one row per detected trap. Set
-`return_artifacts=False` for a standalone DataFrame. To reuse a permutation
-for removal, see the [cached trap workflow](./docs_trap_features.md).
-
-```python
-trap_df = watcher.analyze_traps(
-    layers=[ww.LAYER_TYPE.DENSE], rng=123, return_artifacts=False,
-    trap_burden=True, trap_burden_mode="full", plot=False,
-)
-```
+### Early stopping
 
 <details>
-<summary>Trap burden metrics and example spectra</summary>
+<summary>Compare loss and the average exponent across checkpoints (experimental)</summary>
 
-#### Trap variance burden
+In this Transformer run, the average `alpha` dropped below 2 as test loss
+began to rise. Check this pattern against your own validation curve before
+using it to stop training.
 
-Use `trap_burden_mode="full"` to compare unpermuted trap vectors with the
-original weight matrix’s singular vectors. The default `"fast"` mode reuses
-the permuted basis and samples bulk modes. Its overlap values describe the
-permuted basis only.
+![Training and test loss alongside mean alpha](./img/early_stopping.png)
 
-PR359 paper burden:
-`trap_variance_burden_old = trap_delta^2 * trap_q * trap_top_sector_overlap^2`
-
-New IPR burden:
-`trap_variance_burden_ipr = spectral_excess_abs * ipr_lift_excess_pos * ov_lam_weighted_var`
-
-New Top5 burden:
-`trap_variance_burden_top5 = spectral_excess_abs * log1p_top_5_lift * ov_rank_mean`
-
-Canonical selected burden:
-`trap_variance_burden` is controlled by `trap_burden_variant`.
-
-`trap_variance_burden_old` is provided for PR359 compatibility and comparison against the newer burden formulations.
-
-Where:
-- `spectral_excess_abs` measures trap strength above the MP bulk edge.
-- `ipr_lift_excess_pos` measures localization relative to bulk modes.
-- `top_5_lift` measures concentration of the trap matrix relative to bulk modes.
-- `ov_lam_weighted_var` measures how broadly the trap overlaps eigenvalue scales of `X = W^T W`.
-- `ov_rank_mean` measures where the trap lives in the eigenbasis rank ordering of `X`.
-
-Fig (a) is well trained; Fig (b) may be over-fit.
-	
-That orange spike on the far right is the tell-tale clue; it's caled a **Correlation Trap**.  
-
-A **Correlation Trap** is characterized by Fig (b); here the actual (green) and random (red) ESDs look almost identical, except for a small shelf of correlation (just right of 0). And random (red) ESD, the largest eigenvalue (orange) is far to the right of and seperated from the bulk of the ESD.
-	
-![Correlation Traps](./img/correlation_trap.jpeg)
-	
-When layers look like Figure (b) above, then they have not been trained properly because they look almost random, with only a little bit of information present. And the information the layer learned may even be spurious.
-	
-The `SVDSharpness` transform can be used to remove Correlation Traps during training (after each epoch) or after training using 
-	
-```python
-sharpened_model = watcher.SVDSharpness(model=...)
-```
-	
-Sharpening a model is similar to clipping the layer weight matrices, but uses Random Matrix Theory to do this in a more principle way than simple clipping.
-	
 </details>
 
-### Early Stopping
-<details>
- <summary>
-	 <b>Note:</b> This is experimental but we have seen some success here
- </summary>
-	
-The WeightWatcher `alpha` metric may be used to detect when to apply early stopping.  When the average `alpha` (summary statistic) drops below `2.0`, this indicates that the model may be over-trained and early stopping is necesary.
-
-Below is an example of this, showing training loss and test lost curves for a small Transformer model, trained from scratch, along with the average `alpha` summary statistic.
-
-![Early Stopping](./img/early_stopping.png)
-
-We can see that as the training and test losses decrease, so does `alpha`. But when the test loss saturates and then starts to increase, `alpha` drops below `2.0`.
-	
-**Note:** this only work for very well trained models, where the optimal `alpha=2.0` is obtained
-	
-</details>
-
-
-
-<hr>
-
-
-
-## Additional Features
+## Additional features
 
 <details>
-<summary>
-There are many advanced features, described below
-</summary>
+<summary>Filter layers, save plots, compare models and select other fits</summary>
 
-<hr>
-
-### Filtering
-
----
-
-#### Filter by layer type
+### Filtering examples
 
 ```python
 details = watcher.analyze(layers=[ww.LAYER_TYPE.CONV2D, ww.LAYER_TYPE.DENSE])
-```
-
-#### filter by layer ID or name
-	
-```python
-details=watcher.analyze(layers=[20])
-```
-
-### Calculations
-
----
-
-#### minimum, maximum number of eigenvalues of the layer weight matrix
-
-Sets the minimum and maximum size of the weight matrices analyzed.
-Setting max is useful for a quick debugging.
-
-```python
+details = watcher.analyze(layers=[20])
 details = watcher.analyze(min_evals=50, max_evals=500)
 ```
 
 #### Choose a power-law fit
 
 Use the default `pl_package="ww"` for maximum likelihood estimation or
-[Sharp MP](#sharp-mp) for a joint bulk and tail fit. To estimate a population
+[Slope-MP](#slope-mp) for a joint bulk and tail fit. To estimate a population
 exponent, use [Silverstein](#silverstein-experimental) with
 `pl_package="silverstein"`. For a truncated
 power law, use `pl_package="powerlaw"` with `fit="TPL"` or `fit="E_TPL"`.
@@ -803,20 +753,8 @@ details = watcher.analyze(pl_package="powerlaw", fit="TPL")
 watcher.analyze(plot=True, savefig="plot_save_directory")
 ```
 
-`traps=True` adds randomized spectrum plots. Sharp MP plots the fitted
+`traps=True` adds randomized spectrum plots. Slope-MP plots the fitted
 bulk and tail densities alongside the empirical spectrum.
-
-#### Fit the MP bulk separately
-
-`mp_fit=True` adds a separate Marchenko–Pastur bulk fit to the observed
-spectrum. It leaves the power-law estimator unchanged. For a joint fit,
-use [Sharp MP](#sharp-mp).
-
-```python
-details = watcher.analyze(mp_fit=True, traps=True)
-print(details[["num_spikes", "sigma_mp", "mp_softrank",
-               "rand_num_spikes", "rand_sigma_mp", "rand_mp_softrank"]])
-```
 
 #### Fetch the spectrum of a specific layer
 
@@ -825,93 +763,46 @@ layer_id = int(watcher.describe().iloc[0]["layer_id"])
 esd = watcher.get_ESD(layer=layer_id)
 ```
 
-### Model Analysis
+### Model analysis
 
----
+`watcher.describe()` lists layers without computing spectra.
+Use `watcher.distances(initial_model, trained_model)` to compare weights
+before and after training.
 
-#### describe a model 
-Describe a model and report the `details` dataframe, without analyzing it
+### Compatibility
 
-```python
-details = watcher.describe(model=model)
-```
-
-#### comparing two models 
-The new distances method reports the distances between two models, such as the norm between the initial weight matrices and the final, trained weight matrices
-
-```python
-details = watcher.distances(initial_model, trained_model)
-```
-
-### Compatability
-
----
-
-#### compatability with version 0.2.x
-
-The new 0.4.x version of WeightWatcher treats each layer as a single, unified set of eigenvalues.
-In contrast, the 0.2.x versions split the Conv2D layers into n slices, one for each receptive field.
-The `pool=False` option provides results which are back-compatable with the 0.2.x version of WeightWatcher,
-(which used to be called `ww2x=True`) with details provide for each slice for each layer.
-Otherwise, the eigenvalues from each slice of th3 Conv2D layer are pooled into one ESD.
-
-```python
-details = watcher.analyze(pool=False)
-```
+WeightWatcher pools Conv2D slices into one spectrum per layer by default.
+Use `watcher.analyze(pool=False)` for one result per slice, as in 0.2.x.
 
 </details>
-
-<hr>
 
 ## Requirements
 
-- Python 3.7+
-
-### Frameworks supported
-
-- TensorFlow 2.x / Keras
-- PyTorch
-- Hugging Face checkpoints
-
-Install the framework used by your model. CPU analysis works without CUDA or TorchTPU.
-
-### Layers supported 
-
-- Dense / Linear / Fully Connected (and Conv1D)
-- Conv2D
-
-## Tips for First Time Users
+Use Python 3.7+ with PyTorch or TensorFlow 2.x / Keras. WeightWatcher also reads
+Hugging Face checkpoints. Supported layer types include dense (linear), Conv1D and Conv2D.
 
 <details>
-<summary>
-On using WeighWtatcher for the first time.  I recommend selecting at least one trained model, and running `weightwatcher` with all analyze options enabled, including the plots.  From this, look for:
-</summary>
+<summary>Install from source and check the version</summary>
 
-- if the layers ESDs are well formed and heavy tailed
-- if any layers are nearly random, indicating they are not well trained
-- if all the power law a fits appear reasonable, and `xmin` is small enough that the fit captures a reasonable section of the ESD tail
+```sh
+git clone https://github.com/CalculatedContent/WeightWatcher.git
+cd WeightWatcher
+python -m pip install .
+python -c "import weightwatcher as ww; print(ww.__version__)"
+```
 
-Moreover, the Power Laws and alpha fit only work well when the ESDs are both heavy tailed *and* can be easily fit to a single power law.
-Occasionally the power law and/or alpha fits don't work.  This happens when
-- the ESD is random (not heavy tailed), `alpha > 8.0`
-- the ESD is multimodal (rare, but does occur)
-- the ESD is heavy tailed, but not well described by a single power law.  In these cases, sometimes `alpha` only fits the the **very last** part of the tail, and is **too** large. This is easily seen on the Lin-Lin plots
-
-In any of these cases, I usually throw away results where `alpha > 8.0` because they are spurious. If you suspect your layers are undertrained, you have to look both at `alpha` and a plot of the ESD itself (to see if it is heavy tailed or just random-like).
+Use a JAX runtime for the target device when selecting
+`pl_backend="jax_cpu"`, `"gpu"` or `"tpu"`.
 
 </details>
-	
-<hr>
 
 ## How to Release
 <details>
-<summary>
-Publishing to the PyPI repository:
-</summary>
+<summary>Publish to PyPI</summary>
 
 ```sh
 # 1. Check in the latest code with the correct revision number (__version__ in __init__.py)
-vi weightwatcher/__init__.py # Increse release number, remove -dev to revision number
+vi weightwatcher/__init__.py # Increase release number, remove -dev to revision number
 git commit
 # 2. Check out latest version from the repo in a fresh directory
 cd ~/temp/
@@ -935,25 +826,33 @@ twine upload dist/*.whl
 
 </details>
 
-<hr>
-
 ## License
 
 [Apache License 2.0](LICENSE.txt)
 
-<hr>
+## Quick Links
+
+[WeightWatcher](https://weightwatcher.ai) · [WeightWatcher Pro](https://weightwatcher-ai.com) · [Discord](https://discord.gg/uVVsEAcfyF) · [Blog](https://calculatedcontent.com/) · [Example notebooks](https://github.com/CalculatedContent/WeightWatcher-examples)
+
+<details>
+<summary>Talks, papers and podcasts</summary>
+
+- [Cohere for AI](https://www.youtube.com/watch?v=NXqO4nDNIwo) and [NeurIPS 2023](https://youtu.be/xEuBwBj_Ov4)
+- [SETOL monograph](https://arxiv.org/abs/2507.17912) and [Grokking paper](https://arxiv.org/abs/2506.04434)
+- [Practical AI](https://changelog.com/practicalai/194), [The Prompt Desk](https://smartlink.ausha.co/the-prompt-desk/data-free-quality-analysis-of-deep-neural-nets-with-charles-h-martin) and [The TWIML AI Podcast](https://www.youtube.com/watch?v=pxPCKR6ED4s)
+
+</details>
 
 ## Academic Presentations and Media Appearances
 
-This tool is based on state-of-the-art research done in collaboration with UC Berkeley:
-
 <details>
 <summary>
-WeightWatcher has been featured in top journals like JMLR and Nature:	
+Research papers and collaborations with UC Berkeley
 </summary>
+
 #### Latest papers and talks
 
-- [SETOL: A Semi-Empirical Theory of (Deep) Learning] (in progress)
+- [SETOL: A Semi-Empirical Theory of (Deep) Learning](https://arxiv.org/abs/2507.17912)
 
 - [Post-mortem on a deep learning contest: a Simpson's paradox and the complementary roles of scale metrics versus shape metrics](https://arxiv.org/abs/2106.00734)
 
@@ -963,7 +862,7 @@ WeightWatcher has been featured in top journals like JMLR and Nature:
 
   - [Repo for Nature paper](https://github.com/CalculatedContent/ww-trends-2020)
 
-- [(JMLR in press) Implicit Self-Regularization in Deep Neural Networks: Evidence from Random Matrix Theory and Implications for Learning](https://arxiv.org/abs/1810.01075)
+- [(JMLR) Implicit Self-Regularization in Deep Neural Networks: Evidence from Random Matrix Theory and Implications for Learning](https://arxiv.org/abs/1810.01075)
 
 - [Traditional and Heavy Tailed Self Regularization in Neural Network Models](https://arxiv.org/abs/1901.08276)
 
@@ -976,12 +875,12 @@ WeightWatcher has been featured in top journals like JMLR and Nature:
   - Notebook for paper (https://github.com/CalculatedContent/PredictingTestAccuracies)
 
 - [Rethinking generalization requires revisiting old ideas: statistical mechanics approaches and complex learning behavior](https://arxiv.org/abs/1710.09553)
-	
+
 </details>
 
 <details>
 <summary>
-and has been presented at Stanford, UC Berkeley, KDD, etc:
+Presentations at Stanford, UC Berkeley and KDD
 </summary>
 
 - [NERSC Summer 2018](https://www.youtube.com/watch?v=_Ni5UDrVwYU)
@@ -999,19 +898,19 @@ and has been presented at Stanford, UC Berkeley, KDD, etc:
 - [KDD 2019 Workshop: Statistical Mechanics Methods for Discovering
   Knowledge from Production-Scale Neural Networks](https://dl.acm.org/doi/abs/10.1145/3292500.3332294)
 
-- [KDD 2019 Workshop: Slides](https://www.stat.berkeley.edu/~mmahoney/talks/dnn_kdd19_fin.pdf) 
-	
+- [KDD 2019 Workshop: Slides](https://www.stat.berkeley.edu/~mmahoney/talks/dnn_kdd19_fin.pdf)
+
 </details>
 
 <details>
 <summary>
 WeightWatcher has also been featured at local meetups and many popular podcasts
 </summary>
-	
-#### Popular Popdcasts and Blogs
+
+#### Popular Podcasts and Blogs
 
 - [This Week in ML](https://twimlai.com/meetups/implicit-self-regularization-in-deep-neural-networks/)
- 
+
 - [Data Science at Home Podcast](https://podcast.datascienceathome.com/e/episode-70-validate-neural-networks-without-data-with-dr-charles-martin/)
 
 - [Aggregate Intellect VLog](https://aisc.ai.science/events/2019-11-06)
@@ -1036,7 +935,7 @@ WeightWatcher has also been featured at local meetups and many popular podcasts
 
 - [PyTorch2021 Poster  April 2021](presentations/pytorch2021_poster.pdf)
 
-#### Recent talk(s) by Mike Mahoney, UC Berekely
+#### Recent talk(s) by Mike Mahoney, UC Berkeley
 
 - [IARAI, the Institute for Advanced Research in Artificial Intelligence](https://www.youtube.com/watch?v=Pirni67ZmRQ)
 

@@ -126,6 +126,7 @@ def test_silverstein_public_fit_tuple_and_failure():
 
 
 @pytest.mark.parametrize("package,fixture", [
+    (None, lambda: slope_fixture(2.3)),
     ("sharp_mp", lambda: slope_fixture(2.3)),
     ("silverstein", population_fixture),
 ])
@@ -139,9 +140,11 @@ def test_both_erg_gauges_end_to_end(package, fixture):
         model[0].weight[:, :m].copy_(torch.diag(torch.from_numpy(np.sqrt(x))))
     watcher = WeightWatcher(model=model)
     opts = dict(min_evals=12, plot=False, svd_method="accurate")
-    old_default = watcher.analyze(ERG=True, **opts).iloc[0]
-    assert "ERG_gap_new" not in old_default.index
-    r = watcher.analyze(pl_package=package, ERG=True, **opts).iloc[0]
+    mle = watcher.analyze(pl_package="ww", ERG=True, **opts).iloc[0]
+    assert "ERG_gap_new" not in mle.index
+    if package is not None:
+        opts["pl_package"] = package
+    r = watcher.analyze(ERG=True, **opts).iloc[0]
     assert r.status == "success"
     assert r.pl_backend_used == "cpu"
     old_rank, _ = detX_constraint(np.sort(x))

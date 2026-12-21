@@ -87,12 +87,14 @@ def test_unresolved_candidate_is_diagnostic_only(converged, outliers, error):
     assert error in details["sharp_mp_error"]
 
 
-def test_pooled_convolution_fails_before_optimization():
+@pytest.mark.parametrize("options", [{}, {"pl_package": "sharp_mp"}],
+                         ids=["default", "explicit-slope-mp"])
+def test_pooled_convolution_fails_before_optimization(options):
     with torch.random.fork_rng(devices=[]):
         model = torch.nn.Sequential(torch.nn.Conv2d(16, 32, 2, bias=False))
     with patch.object(sharp, "least_squares") as solver:
         row = WeightWatcher(model=model).analyze(
-            pl_package="sharp_mp", ERG=True, svd_method="accurate", plot=False).iloc[0]
+            ERG=True, svd_method="accurate", plot=False, **options).iloc[0]
     solver.assert_not_called()
     assert row.status == "failed"
     assert "one complete" in row.sharp_mp_error

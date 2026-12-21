@@ -13,12 +13,16 @@
 **WeightWatcher** compares neural network layers and detects correlation traps
 using only model weights. No training or test data is required.
 
+**New in 0.9.4** · [Slope-MP](#slope-mp) is now the default estimator for `alpha`.
+To reproduce the previous maximum likelihood estimate (MLE), use
+`watcher.analyze(pl_package="ww")`.
+
 [Install](#installation) · [Run an example](#usage) · [Inspect traps](#correlation-traps) · [More examples](https://github.com/CalculatedContent/WeightWatcher-examples)
 
 <details>
 <summary>Version and documentation links</summary>
 
-**WeightWatcher 0.9.3** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
+**WeightWatcher 0.9.4** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
 
 </details>
 
@@ -32,8 +36,8 @@ Choose one `pl_package` per call.
 | Option | What you get |
 | --- | --- |
 | `traps=True` | [Correlation traps](#correlation-traps) per layer (`num_traps`) |
-| `pl_package="ww"` | [Default MLE](#power-law-fits) for `alpha` and `xmin` |
-| `pl_package="sharp_mp"` | [Slope-MP](#slope-mp) fit of the bulk and tail together |
+| `pl_package="sharp_mp"` | **[Slope-MP](#slope-mp) (default)** fits the bulk and tail together |
+| `pl_package="ww"` | [MLE](#power-law-fits) for compatibility with 0.9.3 |
 | `mp_fit=True` | [MP fit](#fit-the-mp-bulk-separately) and `num_spikes` before shuffling |
 | `ERG=True` | [Trace-log crossing](#erg-gap) and `ERG_gap` |
 | `plot=True` | [Plots](#plotting-the-spectrum) of each layer’s spectrum and fit |
@@ -61,21 +65,23 @@ import weightwatcher as ww
 
 watcher = ww.WeightWatcher(model=model)
 details = watcher.analyze(traps=True)
-cols = ["layer_id", "name", "alpha", "num_traps"]
+cols = ["name", "alpha", "status", "num_traps"]
 print(details[cols].round(3))
 ```
 
 The pandas DataFrame has one row per analyzed layer. For this example, we
 trained a small network on handwritten digits, then set one weight in `fc2` to 5.0.
 
-| layer_id | name | alpha | num_traps |
-| ---: | :--- | ---: | ---: |
-| 1 | fc1 | 2.659 | 0 |
-| 2 | **fc2** | 2.265 | **1** |
-| 3 | fc3 | 2.389 | 0 |
-| 4 | fc4 | 3.432 | 0 |
+| name | alpha | status | num_traps |
+| :--- | ---: | :--- | ---: |
+| fc1 | 2.832 | success | 0 |
+| **fc2** | 2.269 | success | **1** |
+| fc3 | 2.463 | success | 0 |
+| fc4 | -1.000 | failed | 0 |
 
 Only **fc2** shows a trap. All four layers had zero traps before the change.
+The output layer `fc4` has 10 modes. Slope-MP requires at least 12 positive
+modes, so `-1` marks a failed fit. Trap counts are computed independently.
 
 <details>
 <summary>Try a pretrained model with Torchvision</summary>
@@ -88,8 +94,9 @@ import weightwatcher as ww
 
 model = models.vgg19_bn(weights="DEFAULT")
 watcher = ww.WeightWatcher(model=model)
-details = watcher.analyze(traps=True)
-cols = ["layer_id", "name", "alpha", "num_traps"]
+# Fit the dense layers with Slope-MP. Use pl_package="ww" for pooled Conv2D.
+details = watcher.analyze(layers=[ww.LAYER_TYPE.DENSE], traps=True)
+cols = ["name", "alpha", "status", "num_traps"]
 print(details[cols].round(3))
 print(watcher.get_summary(details))
 ```
@@ -188,22 +195,38 @@ print(fits[["layer_id", "status", "alpha", "xmin", "num_traps", "ERG_gap"]])
 
 ## Power-law fits
 
-The default estimator (`pl_package="ww"`) locates the start of the power-law
-tail (`xmin`) and estimates its exponent (`alpha`) by maximum likelihood.
+In 0.9.4, `analyze()`, `analyze_vectors()` and `fit_powerlaw()` default to
+Slope-MP. The fitted cutoff `xmin`, exponent `alpha`, tail count and ERG gap
+can change for the same weights. Use the same estimator across checkpoints.
+
+```python
+slope = watcher.analyze()                 # Same as pl_package="sharp_mp"
+mle = watcher.analyze(pl_package="ww")    # WeightWatcher 0.9.3 default
+```
+
+Choose MLE for pooled Conv2D spectra, inverse or intra-layer analyses, or
+`fix_fingers="clip_xmax"`. For precomputed eigenvalues, supply the original
+matrix dimensions to Slope-MP. MLE also works without the shape.
+
+```python
+slope_fit = watcher.fit_powerlaw(evals, matrix_shape=(M, N), plot=False)
+mle_fit = watcher.fit_powerlaw(evals, pl_package="ww", plot=False)
+```
+
 Use `watcher.get_summary(details)` for averages across layers.
 
 <a id="sharp-mp"></a>
 
 ### Slope-MP
 
-The experimental `pl_package="sharp_mp"` option fits a Marchenko–Pastur (MP) bulk
+Slope-MP (`pl_package="sharp_mp"`) fits a Marchenko–Pastur (MP) bulk
 and a Pareto tail together. Use it on a complete 2-D matrix spectrum.
 Where the two overlap, a mode above `xmin` can still belong to the bulk.
 
 <details>
 <summary>Slope-MP output columns, fit requirements and diagnostics</summary>
 
-The experimental fit estimates the bulk mean, effective aspect ratio,
+The fit estimates the bulk mean, effective aspect ratio,
 tail weight, onset and exponent jointly.
 The survival-slope fit leaves $\alpha$ free. It uses the objective from
 the research implementation in `rg_optimizers` at commit
@@ -233,9 +256,7 @@ failed fits from exponent averages. WeightWatcher never substitutes an MLE fit.
 
 Slope-MP does not support pooled or partial spectra, fixed onset,
 `xmax="force"`, automatic finger clipping, sampling, inverse or intra-layer
-spectra, or truncated power laws. For a precomputed spectrum of squared
-singular values, use
-`watcher.fit_powerlaw(evals, pl_package="sharp_mp", matrix_shape=(M, N), plot=False)`.
+spectra, or truncated power laws.
 
 </details>
 
@@ -249,7 +270,7 @@ number of retained modes.
 <summary>Normalization, crossing rule and worked example</summary>
 
 Slope-MP uses $g=x_{\min}\exp(1/(\alpha-1))$, which equals $e\,x_{\min}$
-at $\alpha=2$. The default MLE estimators keep their Frobenius normalization.
+at $\alpha=2$. The optional MLE retains its Frobenius normalization.
 For Slope-MP and Silverstein, both the old and new rank gaps are reported.
 
 Slope-MP scans the full spectrum in descending order, retaining eigenvalues
@@ -316,7 +337,7 @@ ratios of at least 0.1. Both objectives use 40 midpoint Pareto quantiles.
 
 #### Full-spectrum Anderson–Darling grid search
 
-On the development branch, select `silverstein_init="full_ad"` to start the
+Select `silverstein_init="full_ad"` to start the
 Silverstein fit from the [full AD benchmark](https://github.com/CalculatedContent/rg_optimizers/blob/9503cc3998c04668955457349aa6d22733e95a0a/experiments/shakespeare_muon_silverstein_profile/grid/dyadic/starts/README.md).
 
 ~~~python
@@ -604,8 +625,8 @@ Paired vector analysis requires 2-D matrices.
 <details>
 <summary>Inspect a low-rank adapter or include its base layer (experimental)</summary>
 
-Use `watcher.analyze(peft=True)` for the LoRA update `BA`. WeightWatcher
-labels these layers with `lora_BA`. Use `watcher.analyze(peft="with_base")`
+Use `watcher.analyze(peft=True, pl_package="ww")` for the partial spectrum of the LoRA update `BA`. WeightWatcher
+labels these layers with `lora_BA`. Use `watcher.analyze(peft="with_base", pl_package="ww")`
 to include the base and combined weights when the base layer is available.
 
 Keep the layer names and checkpoint formats aligned. WeightWatcher skips
@@ -725,15 +746,15 @@ using it to stop training.
 ### Filtering examples
 
 ```python
-details = watcher.analyze(layers=[ww.LAYER_TYPE.CONV2D, ww.LAYER_TYPE.DENSE])
+details = watcher.analyze(layers=[ww.LAYER_TYPE.CONV2D, ww.LAYER_TYPE.DENSE], pl_package="ww")
 details = watcher.analyze(layers=[20])
 details = watcher.analyze(min_evals=50, max_evals=500)
 ```
 
 #### Choose a power-law fit
 
-Use the default `pl_package="ww"` for maximum likelihood estimation or
-[Slope-MP](#slope-mp) for a joint bulk and tail fit. To estimate a population
+Use [Slope-MP](#slope-mp) by default or select `pl_package="ww"` for MLE.
+To estimate a population
 exponent, use [Silverstein](#silverstein-experimental) with
 `pl_package="silverstein"`. For a truncated
 power law, use `pl_package="powerlaw"` with `fit="TPL"` or `fit="E_TPL"`.
@@ -772,7 +793,7 @@ before and after training.
 ### Compatibility
 
 WeightWatcher pools Conv2D slices into one spectrum per layer by default.
-Use `watcher.analyze(pool=False)` for one result per slice, as in 0.2.x.
+Use `pl_package="ww"` for pooled convolution spectra or `pool=False` to analyze individual slices.
 
 </details>
 

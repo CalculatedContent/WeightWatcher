@@ -3496,7 +3496,7 @@ class WeightWatcher:
                 svd_method=FAST_SVD,
                 tolerance=WEAK_RANK_LOSS_TOLERANCE,
                 start_ids=DEFAULT_START_ID,
-                pl_package=WW_POWERLAW_PACKAGE,
+                pl_package=DEFAULT_POWERLAW_PACKAGE,
                 xmax=DEFAULT_XMAX,
                 base_model=None,
                 peft = DEFAULT_PEFT,
@@ -3638,8 +3638,8 @@ class WeightWatcher:
            Start layer id counter at 0 or 1
            Only can be reset for PyTorch models, used when the layer_id=0 is undesirable
            
-        pl_package: 'ww' (default) | 'powerlaw' | 'sharp_mp' | 'silverstein'
-           'sharp_mp' opts into the experimental joint MP/Pareto slope fit.
+        pl_package: 'sharp_mp' (default) | 'ww' | 'powerlaw' | 'silverstein'
+           'sharp_mp' fits the MP bulk and Pareto tail together using Slope-MP.
            It requires one complete matrix ESD (at least 12 positive modes)
            and estimates the tail onset and effective MP aspect ratio jointly.
            With ERG=True or detX=True, sharp_mp uses the first downward
@@ -3647,7 +3647,9 @@ class WeightWatcher:
            'silverstein' fits a correlated population covariance density;
            alpha and population onset are latent population parameters.
            Both joint fits report old and new ERG gaps when enabled.
-           The default MLE and the PyPI powerlaw backend are unchanged.
+           Use 'ww' for the previous maximum likelihood estimator (MLE),
+           including pooled convolution spectra and finger clipping.
+           Use 'powerlaw' for truncated power laws.
 
         silverstein_init: 'full_ad', a mapping or a JSON object. Slope-MP supplies
             missing alpha, fraction, scale (eigenvalue units) and onset_ratio.
@@ -3665,11 +3667,10 @@ class WeightWatcher:
            of svd_method. JAX is optional; explicit devices never silently fall back.
            
         xmax: None | -1 | -2 ... |  'force'
-           If 'force', resets the powerlaw_package to 'powerlaw'
+           Use 'force' only with pl_package='powerlaw'.
            if an int (-1, -2), ignores the top N eigenvalues
            
-           Must be set to use fix_fingers, TPL, E_TPL
-           Can not set 'force' and use the new default powerlaw_package: 'ww' 
+           With Slope-MP, leave xmax unset or omit leading modes by count.
            
            Setting to 'force' may cause the powerlw fits to find undesirable local minima, which can induce fingers
            
@@ -4879,6 +4880,9 @@ class WeightWatcher:
             pool=False
             
         params = DEFAULT_PARAMS.copy()
+        # describe() only reads layer metadata. The joint fitter's limits
+        # on intra-layer spectra do not apply to this iterator.
+        params[PL_PACKAGE] = WW_POWERLAW_PACKAGE
         if include_moe_experts:
             params["include_moe_experts"] = True
             params["describe_moe_metadata"] = not (intra or stacked or peft or self.base_model is not None)
@@ -5294,7 +5298,7 @@ class WeightWatcher:
 
     def _fit_sharp_mp_powerlaw(self, evals, matrix_shape, xmax, plot, layer_name,
                                plot_id, savedir, savefig, details, backend='cpu'):
-        """Adapt the experimental joint slope fit to the legacy fit tuple."""
+        """Adapt the Slope-MP fit to the public fit tuple."""
         from .WW_sharp_mp import fit_sharp_mp, mixture_density
 
         if details is None:
@@ -5494,12 +5498,15 @@ class WeightWatcher:
                      sample=False, sample_size=None,  savedir=DEF_SAVE_DIR, savefig=True, \
                      thresh=EVALS_THRESH,\
                      fix_fingers=False, finger_thresh=DEFAULT_FINGER_THRESH, xmin_max=None, max_fingers=DEFAULT_MAX_FINGERS, \
-                     fit_type=POWER_LAW, pl_package=WW_POWERLAW_PACKAGE,
+                     fit_type=POWER_LAW, pl_package=DEFAULT_POWERLAW_PACKAGE,
                      matrix_shape=None, sharp_mp_details=None,
                      silverstein_details=None, pl_backend='cpu', silverstein_init=None,
                      silverstein_objective='cdf', silverstein_fix_alpha=False,
                      silverstein_onset_l2=0.):
-        """Fit eigenvalues to powerlaw or truncated_power_law
+        """Fit a spectrum of squared singular values.
+
+        The default Slope-MP fit needs the original matrix_shape=(M, N).
+        Pass pl_package="ww" for the previous MLE, which needs no shape.
         
             if xmin is 
                 'auto' or None, , automatically set this with powerlaw method
@@ -5520,7 +5527,8 @@ class WeightWatcher:
             silverstein_init = validate_init(silverstein_init)
         if pl_package in JOINT_POWERLAW_PACKAGES:
             if matrix_shape is None:
-                raise ValueError('matrix_shape is required for joint fits')
+                raise ValueError('matrix_shape is required for joint fits. Supply (M, N) '
+                                 'or choose pl_package="ww" for MLE.')
             if (fit_type not in [PL, POWER_LAW] or xmin not in (None, -1) or
                     xmin_max is not None or fix_fingers or sample):
                 raise ValueError('Joint fits require automatic onset, no finger clipping or sampling')
@@ -6258,7 +6266,10 @@ class WeightWatcher:
         
         params[POOL] = pool
         params[LAYERS] = layers
-        params[FIT] = fit # only useful for method=LAMBDA_MINa
+        # Smoothing changes weights. Keep its historical MLE rank and
+        # Frobenius detX normalization, which needs no fitted exponent.
+        params[PL_PACKAGE] = WW_POWERLAW_PACKAGE
+        params[FIT] = fit
         params[PLOT] = False
         params[START_IDS] = start_ids
 
@@ -6586,14 +6597,14 @@ class WeightWatcher:
 
     def analyze_vectors(self, model=None, layers=[], min_evals=DEFAULT_MIN_EVALS, max_evals=DEFAULT_MAX_EVALS,
                         plot=True, savefig=DEF_SAVE_DIR, channels=None, svd_method=FAST_SVD,
-                        pl_package=WW_POWERLAW_PACKAGE, fit_tail=True, vector_entropy_thresholds=None,
+                        pl_package=DEFAULT_POWERLAW_PACKAGE, fit_tail=True, vector_entropy_thresholds=None,
                         pl_backend='cpu'):
         """Return one row per paired singular mode for the selected layers.
 
         U and V refer to the rows and columns of each matrix in Wmats,
         respectively (after WeightWatcher's framework-specific extraction).
-        The legacy histogram entropy and localization/participation ratios
-        are unchanged. By default fit the ESD to identify bulk and tail.
+        By default Slope-MP estimates the cutoff between bulk and tail.
+        Use pl_package="ww" for MLE or fit_tail=False to skip fitting.
         Optional absolute entropy thresholds are a mapping with keys 'u'
         and/or 'v'; these are not dimension-calibrated significance tests.
         """

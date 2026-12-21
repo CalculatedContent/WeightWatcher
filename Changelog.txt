@@ -6,9 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.4] - 2026-12-18
+
 ### Added
 
-- `silverstein_init="full_ad"` selects one Pareto start by full-spectrum Anderson–Darling distance across a grid of population models and scales. The layer output includes the normalized AD scores for the Pareto and best competing null model, the null model name and the number of grid candidates. The default Slope-MP search, local CDF objective and conditional KS rule remain unchanged. See the [full AD example](./README.md#full-spectrum-andersondarling-grid-search).
+- Select `silverstein_objective="ad"` for direct, bounded Anderson–Darling optimization on CPU. This opt-in solver uses a Slope MP start and eight deterministic perturbations, then compares eligible fits at higher resolution. Existing CDF, joint and standard WeightWatcher defaults remain unchanged.
+- With the AD objective, choose `silverstein_init="grid_only"` for a grid estimate, `"full_ad"` to refine a grid start, or `"full_ad_fine"` for a local grid followed by nonlinear refinement. Inspect final and local AD, winning start and function evaluations. Population mass is a model parameter. Validate an observed tail boundary or truncation rank separately.
+
+- `silverstein_init="full_ad"` selects one Pareto start by full-spectrum Anderson–Darling distance across a grid of population models and scales. The layer output includes the normalized AD scores for the Pareto and best competing null model, the null model name and the number of grid candidates. The CDF objective keeps its upper-decile KS selection rule. See the [full AD example](./README.md#full-spectrum-andersondarling-grid-search).
 
 ### Changed
 

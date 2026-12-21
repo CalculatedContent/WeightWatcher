@@ -18,7 +18,7 @@ using only model weights. No training or test data is required.
 <details>
 <summary>Version and documentation links</summary>
 
-**WeightWatcher 0.9.3** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
+**WeightWatcher 0.9.4** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
 
 </details>
 
@@ -289,7 +289,55 @@ print(details[["status", "alpha", "silverstein_alpha_center",
                "silverstein_alpha_spread", "silverstein_tail_ks", "D"]])
 ~~~
 
-#### How the fit starts
+#### Direct Anderson–Darling optimization in 0.9.4
+
+To estimate a **population exponent** by full-spectrum Anderson–Darling
+(AD) distance, use the CPU objective below. The existing CDF and joint
+objectives remain available. Calls without an objective retain the CDF
+default.
+
+~~~python
+details = watcher.analyze(pl_package="silverstein",
+                          silverstein_objective="ad", plot=False)
+print(details[["status", "alpha", "silverstein_ad", "silverstein_winner",
+               "silverstein_n_valid_starts", "silverstein_alpha_spread"]])
+~~~
+
+This mode fits four population parameters. Slope MP supplies the first
+start. A local generator with seed 42 supplies eight reproducible perturbations.
+Each perturbation moves the exponent by up to 0.5 and multiplies the fraction
+by 0.5 to 2 and the scale and onset ratio by 2/3 to 1.5, uniformly in log space.
+A bounded trust-region solve uses analytic derivatives and 130 Pareto nodes.
+The sparse solve uses 256 extra bulk knots. The final comparison uses 2,048.
+The lowest dense AD wins among converged fits with at least two candidate
+population modes. A nonzero onset penalty contributes to selection.
+A free exponent at either bound leaves the result unresolved.
+
+| `silverstein_init` with objective `"ad"` | Search |
+|---|---|
+| Omitted | Slope MP and eight perturbations |
+| `{"local_search": False}` | One Slope MP start |
+| `"grid_only"` | Best Pareto grid point with no nonlinear solve |
+| `"full_ad"` | Grid winner followed by one nonlinear solve |
+| `"full_ad_fine"` | Grid winner, up to 81 local grid points, one nonlinear solve |
+
+Set `local_search` to true in a grid method mapping to add perturbations
+after grid selection. Grid-only mode excludes perturbations, fixed alpha
+and onset penalties. At the lower level use `fit_silverstein(x, shape,
+objective="ad", init="full_ad_fine")`. Direct AD runs in NumPy/SciPy
+float64 with `pl_backend="cpu"` or `"auto"`. Explicit device requests
+require one of the other objectives.
+
+`silverstein_ad` gives normalized full-spectrum AD at the final resolution.
+`silverstein_local_ad` gives the local score and `silverstein_winner` the
+zero-based start. `silverstein_nfev` counts the winning solve's evaluations.
+`silverstein_fine_grid_ad` records the local grid score when requested.
+`D` and `silverstein_tail_ks` remain descriptive KS distances. Small score
+differences may accompany large exponent changes. Check stability across
+starts. Use sample-level methods to propose an observed boundary and
+validate truncation with held-out predictions.
+
+#### How the CDF and joint fits start
 
 By default, Silverstein calls Slope-MP once on the retained eigenvalues of each
 matrix, after any `xmax` omission. Slope-MP supplies four initial estimates.
@@ -316,7 +364,7 @@ ratios of at least 0.1. Both objectives use 40 midpoint Pareto quantiles.
 
 #### Full-spectrum Anderson–Darling grid search
 
-On the development branch, select `silverstein_init="full_ad"` to start the
+Select `silverstein_init="full_ad"` to start the
 Silverstein fit from the [full AD benchmark](https://github.com/CalculatedContent/rg_optimizers/blob/9503cc3998c04668955457349aa6d22733e95a0a/experiments/shakespeare_muon_silverstein_profile/grid/dyadic/starts/README.md).
 
 ~~~python
@@ -351,7 +399,7 @@ the grid winner, pass `{"method": "full_ad", "local_search": True}` as
 the initialization argument. Numeric seed overrides and grid selection
 are mutually exclusive.
 
-#### Choosing a fit
+#### Choosing a CDF or joint fit
 
 The solver compares converged fits with at least two candidate population
 modes on the **same upper tenth** of the sample spectrum. For m retained
@@ -407,7 +455,7 @@ reports an unresolved fit. The solver uses 52 bisections for float64
 and 34 for float32 to improve the accuracy of the forward CDF.
 Numerical precision cannot guarantee a unique population fit.
 
-- `silverstein_init_source` identifies Slope-MP, a partial override, explicit input or `full_ad`.
+- `silverstein_init_source` identifies Slope-MP, a partial override, explicit input or a named grid.
 - `silverstein_{alpha,fraction,scale,onset_ratio}_center` records the bounded
   center. The corresponding `_init` fields give the winning starting point
   before the solver moves free variables just inside its bounds.
@@ -417,8 +465,8 @@ Numerical precision cannot guarantee a unique population fit.
 
 A small `silverstein_tail_ks` means the selected fit closely matches the
 observed tail shape. If `silverstein_alpha_spread` is large, other starts
-led to different exponents. Treat the reported exponent and candidate ECS
-rank as sensitive to initialization. The spread measures sensitivity and
+led to different exponents. Treat the reported exponent
+as sensitive to initialization. The spread measures sensitivity and
 does not give a confidence interval.
 
 **Optional fixed exponent.** `silverstein_fix_alpha=True` holds the
@@ -440,7 +488,8 @@ closely with the observed spectrum.
   eigenvalue units. `silverstein_population_fraction` gives the fitted mixture mass.
 - `num_pl_spikes` and `silverstein_population_k` give the fitted population
   fraction times the retained dimension, rounded to an integer. Treat this
-  as a candidate ECS rank. Validating retained modes requires a separate test.
+  as a population-model diagnostic. The observed tail and the rank that
+  preserves performance each need an independent check.
 - `xmin` and `silverstein_empirical_cutoff` give the eigenvalue at that rank.
 - Silverstein takes a complete, finite, nonnegative spectrum. After any
   leading-mode omission, it excludes eigenvalues at or below 1e-12 times
@@ -481,7 +530,7 @@ rank cutoff instead. Missing new-formula crossings return NaN.
 
 ### CPU, GPU and TPU spectral fitting
 
-Both `sharp_mp` and `silverstein` accept
+For `sharp_mp` and the Silverstein CDF and joint objectives, use
 `pl_backend="cpu"` (default), `"gpu"`, `"tpu"`, `"auto"`, and
 `"jax_cpu"` (for testing). GPU and TPU fits require a compatible JAX runtime.
 

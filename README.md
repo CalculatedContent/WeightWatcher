@@ -13,41 +13,7 @@
 **WeightWatcher** compares neural network layers and detects correlation traps
 using only model weights. No training or test data is required.
 
-**New in 0.9.5** · Use `fix_fingers=True` with [Slope-MP](#slope-mp), Silverstein, WWFit or powerlaw.
-Slope-MP remains the default estimator for `alpha`.
-To reproduce the previous maximum likelihood estimate (MLE), use
-`watcher.analyze(pl_package="ww")`.
-
-[Install](#installation) · [Run an example](#usage) · [Inspect traps](#correlation-traps) · [More examples](https://github.com/CalculatedContent/WeightWatcher-examples)
-
-<details>
-<summary>Version and documentation links</summary>
-
-**WeightWatcher 0.9.5** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
-
-</details>
-
-<a id="analysis-options-in-092"></a>
-
-## Analysis options
-
-Combine options in one call, such as `watcher.analyze(traps=True, ERG=True)`.
-Choose one `pl_package` per call.
-
-| Option | What you get |
-| --- | --- |
-| `traps=True` | [Correlation traps](#correlation-traps) per layer (`num_traps`) |
-| `pl_package="sharp_mp"` | **[Slope-MP](#slope-mp) (default)** fits the bulk and tail together |
-| `pl_package="ww"` | [MLE](#power-law-fits) for compatibility with 0.9.3 |
-| `mp_fit=True` | [MP fit](#fit-the-mp-bulk-separately) and `num_spikes` before shuffling |
-| `ERG=True` | [Trace-log crossing](#erg-gap) and `ERG_gap` |
-| `plot=True` | [Plots](#plotting-the-spectrum) of each layer’s spectrum and fit |
-| `layers=[...]` | [Selected layers](#filtering) by ID, name or type |
-| `vectors=True` | [Singular vector entropy and localization](#paired-singular-vectors-and-entropy) |
-| `pl_package="silverstein"` | [Silverstein population fit](#silverstein-experimental) (experimental) |
-| `include_moe_experts=True` | [Individual experts](#mixture-of-experts-checkpoints) in MoE checkpoints |
-
-[LoRA adapters](#peft-and-lora-models) · [SVD backends](#svd-backends) · [CPU, GPU and TPU fitting](#cpu-gpu-and-tpu-spectral-fitting) · [Changelog](./Changelog.txt)
+[Install](#installation) · [Run an example](#usage) · [Read the results](#reading-fit-diagnostics) · [More examples](https://github.com/CalculatedContent/WeightWatcher-examples)
 
 ## Installation
 
@@ -59,30 +25,26 @@ Install the framework your model uses. WeightWatcher runs on CPU.
 
 ## Usage
 
-Start with a trained model loaded as `model`.
+Start with a trained model loaded as `model`. In WeightWatcher 0.9.5,
+`analyze()` uses [Slope-MP](#slope-mp) by default.
 
 ```python
 import weightwatcher as ww
 
 watcher = ww.WeightWatcher(model=model)
-details = watcher.analyze(traps=True)
-cols = ["name", "alpha", "status", "num_traps"]
-print(details[cols].round(3))
+details = watcher.analyze()
+print(details[["name", "alpha", "status"]].round(3))
 ```
 
-The pandas DataFrame has one row per analyzed layer. For this example, we
-trained a small network on handwritten digits, then set one weight in `fc2` to 5.0.
+Each row describes one layer. Read `status` first. For a successful fit,
+`alpha` estimates the power-law exponent of the large eigenvalues of the
+layer’s weight correlation matrix. Compare the same layer across checkpoints
+using the same estimator. A failed fit has `alpha = -1`. To see why, run
 
-| name | alpha | status | num_traps |
-| :--- | ---: | :--- | ---: |
-| fc1 | 2.832 | success | 0 |
-| **fc2** | 2.269 | success | **1** |
-| fc3 | 2.463 | success | 0 |
-| fc4 | -1.000 | failed | 0 |
-
-Only **fc2** shows a trap. All four layers had zero traps before the change.
-The output layer `fc4` has 10 modes. Slope-MP requires at least 12 positive
-modes, so `-1` marks a failed fit. Trap counts are computed independently.
+```python
+failed = details["status"] == "failed"
+print(details.loc[failed, ["name", "sharp_mp_error"]])
+```
 
 <details>
 <summary>Try a pretrained model with Torchvision</summary>
@@ -105,6 +67,26 @@ print(watcher.get_summary(details))
 </details>
 
 ### Correlation traps
+
+To check for correlation traps, repeat the analysis with `traps=True`.
+
+```python
+details = watcher.analyze(traps=True)
+print(details[["name", "alpha", "status", "num_traps"]].round(3))
+```
+
+For this example, we trained a small network on handwritten digits, then set one weight in `fc2` to 5.0.
+
+| name | alpha | status | num_traps |
+| :--- | ---: | :--- | ---: |
+| fc1 | 2.832 | success | 0 |
+| **fc2** | 2.269 | success | **1** |
+| fc3 | 2.463 | success | 0 |
+| fc4 | -1.000 | failed | 0 |
+
+Only **fc2** shows a trap. All four layers had zero traps before the change.
+The output layer `fc4` has 10 modes. Slope-MP requires at least 12 positive
+modes, so `-1` marks a failed fit. Trap counts are computed independently.
 
 A correlation trap is a spike above the fitted bulk edge after shuffling a
 layer’s weights. Use `num_traps` to find layers worth inspecting.
@@ -194,6 +176,41 @@ fits = watcher.analyze(
 print(fits[["layer_id", "status", "alpha", "xmin", "num_traps", "ERG_gap"]])
 ```
 
+<a id="analysis-options-in-092"></a>
+
+## Analysis options
+
+<details>
+<summary>Choose layers, estimators, and other analyses</summary>
+
+Combine options in one call, such as `watcher.analyze(traps=True, ERG=True)`.
+Choose one `pl_package` per call.
+
+| Option | What you get |
+| --- | --- |
+| `traps=True` | [Correlation traps](#correlation-traps) per layer (`num_traps`) |
+| `pl_package="sharp_mp"` | **[Slope-MP](#slope-mp) (default)** fits the bulk and tail together |
+| `pl_package="ww"` | [MLE](#power-law-fits) for compatibility with 0.9.3 |
+| `fix_fingers=True` | [Check for an unstable tail fit](#optional-finger-correction) and compare `raw_alpha` with `alpha` |
+| `mp_fit=True` | [MP fit](#fit-the-mp-bulk-separately) and `num_spikes` before shuffling |
+| `ERG=True` | [Trace-log crossing](#erg-gap) and `ERG_gap` |
+| `plot=True` | [Plots](#plotting-the-spectrum) of each layer’s spectrum and fit |
+| `layers=[...]` | [Selected layers](#filtering) by ID, name or type |
+| `vectors=True` | [Singular vector entropy and localization](#paired-singular-vectors-and-entropy) |
+| `pl_package="silverstein"` | [Silverstein population fit](#silverstein-experimental) (experimental) |
+| `include_moe_experts=True` | [Individual experts](#mixture-of-experts-checkpoints) in MoE checkpoints |
+
+[LoRA adapters](#peft-and-lora-models) · [SVD backends](#svd-backends) · [CPU, GPU and TPU fitting](#cpu-gpu-and-tpu-spectral-fitting) · [Changelog](./Changelog.txt)
+
+</details>
+
+<details>
+<summary>Version and documentation links</summary>
+
+**WeightWatcher 0.9.5** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
+
+</details>
+
 ## Power-law fits
 
 In 0.9.5, `analyze()`, `analyze_vectors()` and `fit_powerlaw()` default to
@@ -205,9 +222,9 @@ slope = watcher.analyze()                 # Same as pl_package="sharp_mp"
 mle = watcher.analyze(pl_package="ww")    # WeightWatcher 0.9.3 default
 ```
 
-Choose MLE for pooled Conv2D spectra or inverse or intra-layer analyses.
-For precomputed eigenvalues, supply the original
-matrix dimensions to Slope-MP. MLE also works without the shape.
+Choose MLE for pooled Conv2D spectra, inverse spectra or intra-layer analysis.
+For precomputed eigenvalues, supply the original matrix dimensions to Slope-MP.
+MLE also works without the shape.
 
 ```python
 slope_fit = watcher.fit_powerlaw(evals, matrix_shape=(M, N), plot=False)
@@ -216,6 +233,71 @@ mle_fit = watcher.fit_powerlaw(evals, pl_package="ww", plot=False)
 
 Use `watcher.get_summary(details)` for averages across layers.
 
+### Reading fit diagnostics
+
+`analyze()` returns a pandas DataFrame. `watcher.get_details()` retrieves the
+most recent one without running the fit again. Keep the returned DataFrame
+if you plan to compare it with another run.
+
+<details>
+<summary>Read Slope-MP and Silverstein diagnostics by layer</summary>
+
+Each call runs one estimator. The extra columns use its name as a prefix.
+Choose a successful layer and check how many modes contributed to its fit.
+
+```python
+slope = watcher.analyze()
+ok = slope["status"] == "success"
+print(slope.loc[ok, ["name", "alpha", "num_pl_spikes", "D",
+                     "sharp_mp_slope_rmse", "sharp_mp_score"]])
+
+silver = watcher.analyze(pl_package="silverstein")
+ok = silver["status"] == "success"
+print(silver.loc[ok, ["name", "alpha", "num_pl_spikes", "D",
+                      "silverstein_tail_ks", "silverstein_score"]])
+print(silver.loc[~ok, ["name", "silverstein_error"]])
+```
+
+| What to check | Slope-MP | Silverstein |
+| --- | --- | --- |
+| What does `alpha` describe? | The Pareto component of the observed spectrum | The fitted population distribution |
+| Which modes contribute to `num_pl_spikes`? | Modes with posterior tail probability at least 0.5 | Fitted population tail fraction times the resolved dimension, rounded to a count |
+| What does `D` measure? | Conditional KS distance on the selected tail | KS distance on the full resolved spectrum, also in `silverstein_cdf_ks` |
+| How well does the tail fit? | `sharp_mp_slope_rmse` measures error in the log-survival slope | `silverstein_tail_ks` measures conditional KS distance in the upper tail |
+| What does the score summarize? | `sharp_mp_score` combines CDF, slope and log-survival errors using a robust loss | `silverstein_score` is the root mean square of the fit residuals |
+
+Smaller distances mean closer agreement on the measured region. Compare scores
+within one method and configuration. The two scores use different scales.
+To list all diagnostics for a method, use `slope.filter(regex="^sharp_mp_")`
+or `silver.filter(regex="^silverstein_")`. Both include `pl_backend_used`
+and `pl_fit_precision` in the full DataFrame.
+
+</details>
+
+<details>
+<summary>Get the same diagnostics from a single spectrum</summary>
+
+For a complete array of squared singular values `evals` from an `M` by `N`
+weight matrix, pass an empty dictionary for the selected estimator.
+`fit_powerlaw()` fills it and returns the same eleven values as before.
+
+```python
+extra = {}
+result = watcher.fit_powerlaw(evals, matrix_shape=(M, N), plot=False,
+                              pl_package="sharp_mp", sharp_mp_details=extra)
+(alpha, Lambda, xmin, xmax, D, sigma, num_pl_spikes,
+ num_fingers, raw_alpha, status, warning) = result
+print(status, alpha, extra["sharp_mp_score"])
+
+extra = {}
+result = watcher.fit_powerlaw(evals, matrix_shape=(M, N), plot=False,
+                              pl_package="silverstein", silverstein_details=extra)
+alpha, *_, status, warning = result
+print(status, alpha, extra["silverstein_tail_ks"])
+```
+
+</details>
+
 ### Optional finger correction
 
 `fix_fingers=True` is shorthand for `fix_fingers="clip_xmax"` with any
@@ -223,12 +305,16 @@ of the four estimators. The default is `False`. Each call uses one estimator.
 
 ```python
 details = watcher.analyze(pl_package="sharp_mp", fix_fingers=True)
-print(details[["raw_alpha", "alpha", "num_fingers", "xmax"]])
+print(details[["name", "status", "raw_alpha", "alpha", "num_fingers", "xmax"]])
 
 # The explicit spelling also works with Silverstein.
 details = watcher.analyze(pl_package="silverstein", fix_fingers="clip_xmax",
                           max_fingers=3, finger_thresh=1.0)
 ```
+
+For a successful fit, compare `raw_alpha` with the selected `alpha`. If
+`num_fingers` is zero, the original fit was kept. Otherwise, `xmax` gives
+the largest eigenvalue retained for fitting.
 
 Slope-MP and Silverstein refit the same spectrum, omitting one more leading
 eigenvalue per trial. The first fit whose exponent drops by more than

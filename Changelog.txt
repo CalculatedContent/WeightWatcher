@@ -13,6 +13,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `fix_fingers=True` selects `"clip_xmax"` for WWFit, powerlaw, Slope-MP and Silverstein. Finger correction remains off by default.
 - Slope-MP and Silverstein use the power-law dispatcher for the baseline and clipped fits. Their selected fit supplies the diagnostics, plot, vector cutoff and ERG rank. The original spectrum stays intact.
 - Invalid joint fit options identify the estimator and conflicting setting before layer analysis. Manual integer `xmax` is still available separately.
+- [Reading fit diagnostics](./README.md#reading-fit-diagnostics) shows how to inspect `sharp_mp_*` and `silverstein_*` columns, distinguish the two KS distances and retrieve the corresponding dictionaries for a direct fit.
+- Regression tests compare direct diagnostics with every corresponding column in `analyze()` and `get_details()` for successful and failed layers, with clipping disabled or enabled using either spelling. The eleven-value return format is unchanged.
 
 ## [0.9.4] - 2026-12-21
 

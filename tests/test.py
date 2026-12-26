@@ -2014,7 +2014,7 @@ class Test_VGG11_noModel(Test_Base):
         details = self.watcher.analyze(model=self.model, layers=[self.fc2_layer], pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss,weight_excess_kurtosis,weight_mean,weight_variance".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -3167,7 +3167,7 @@ class Test_VGG11_Base(Test_Base):
         details = self.watcher.analyze(pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss,weight_excess_kurtosis,weight_mean,weight_variance".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -3181,7 +3181,7 @@ class Test_VGG11_Base(Test_Base):
         details = self.watcher.analyze(model=self.model, pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss,weight_excess_kurtosis,weight_mean,weight_variance".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -5297,7 +5297,7 @@ class Test_Pandas(Test_Base):
                             'num_pl_spikes', 'original_rank', 'rank_collapse',
                             'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin']
 
         details = self.watcher.analyze(layers=[67], pl_package=WW_POWERLAW)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
@@ -5330,7 +5330,7 @@ class Test_Pandas(Test_Base):
                             'num_fingers', 'num_pl_spikes', 'original_rank', 'rank_collapse',
                             'rank_deficient', 'rank_loss',  'raw_alpha','rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin']
 
         details = self.watcher.analyze(layers=[67], fix_fingers='clip_xmax', pl_package=WW_POWERLAW)
         print(details.columns)
@@ -5350,7 +5350,8 @@ class Test_Pandas(Test_Base):
             'num_ERG_spikes', 'num_evals', 'num_pl_spikes', 'original_rank', 'rank_collapse',
             'rank_deficient', 'rank_loss', 'rf',
             'sigma', 'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min',
-            'warning', 'weak_rank_loss', 'xmax', 'xmin',
+            'warning', 'weak_rank_loss',
+            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin',
         ]
 
         details = self.watcher.analyze(layers=[67], detX=True, pl_package=WW_POWERLAW)
@@ -5382,6 +5383,7 @@ class Test_Pandas(Test_Base):
                             'rand_num_spikes', 'rand_sigma_mp', 'rank_collapse',
                             'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance',
                             'ww_maxdist', 'ww_softrank', 'xmax', 'xmin']
 
         details = self.watcher.analyze(layers=[67], randomize=True, pl_package=WW_POWERLAW)
@@ -5398,7 +5400,7 @@ class Test_Pandas(Test_Base):
                             'num_pl_spikes', 'original_rank', 'rank_collapse',
                             'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin']
 
         details = self.watcher.analyze(layers=[64, 67], intra=True, pl_package=WW_POWERLAW)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
@@ -5414,7 +5416,8 @@ class Test_Pandas(Test_Base):
                             'mp_softrank', 'norm', 'num_evals', 'num_pl_spikes',
                             'num_spikes', 'original_rank', 'rank_collapse',
                             'rank_deficient', 'rank_loss', 'rf', 'sigma', 'sigma_mp', 'spectral_norm',
-                            'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss', 'xmax', 'xmin']
+                            'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin']
 
         details = self.watcher.analyze(layers=[67], mp_fit=True, pl_package=WW_POWERLAW)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")

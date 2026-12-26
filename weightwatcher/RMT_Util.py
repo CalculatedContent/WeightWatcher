@@ -454,6 +454,38 @@ def calc_rank_loss(svals, N, tol=None):
     rank = matrix_rank(svals, N, tol=tol) #np.linalg.matrix_rank(W)
     return len(svals) - rank
 
+def weight_statistics(matrices):
+    """Population moments over the entries of all matrices in one output row.
+
+    Center before squaring and use bounded float64 scratch space even for
+    strided convolution slices and large embedding matrices.
+    """
+    if isinstance(matrices, np.ndarray):
+        matrices = [matrices]
+    arrays = [np.asarray(w) for w in matrices if w is not None and np.size(w)]
+    if not arrays or any(np.iscomplexobj(w) for w in arrays):
+        return dict(weight_mean=np.nan, weight_variance=np.nan, weight_excess_kurtosis=np.nan)
+
+    count = sum(w.size for w in arrays)
+    mean = sum(w.sum(dtype=np.float64) for w in arrays) / count
+    first = arrays[0].flat[0]
+    constant = True
+    second = fourth = 0.
+    for w in arrays:
+        for block in np.nditer(w, flags=['external_loop', 'buffered'], buffersize=65536):
+            constant = constant and np.all(block == first)
+            centered = np.subtract(block, mean, dtype=np.float64)
+            np.square(centered, out=centered)
+            second += centered.sum()
+            fourth += np.sum(np.square(centered, out=centered))
+    # A rounded mean can otherwise give a constant layer a tiny variance.
+    if constant:
+        return dict(weight_mean=float(first), weight_variance=0., weight_excess_kurtosis=np.nan)
+    variance = second / count
+    excess = (fourth / count) / variance ** 2 - 3. if variance > 0 else np.nan
+    return dict(weight_mean=mean, weight_variance=variance, weight_excess_kurtosis=excess)
+
+
 def spectral_rank_metrics(eigenvalues):
     """Return rank and trace concentration for the full, untrimmed Gram spectrum."""
     x = np.asarray(eigenvalues, dtype=np.float64)

@@ -185,7 +185,7 @@ Use `pl_package` to choose one estimator or [compare several](#reading-fit-diagn
 | Option | What you get |
 | --- | --- |
 | `traps=True` | [Correlation traps](#correlation-traps) per layer (`num_traps`) |
-| `pl_package=None` | [Shared spectral metrics](#shared-spectral-metrics) without fitting a power law |
+| `pl_package=None` | [Weight and spectral statistics](#shared-spectral-metrics) without a power-law fit |
 | `pl_package="ww"` | **[WWFit MLE](#power-law-fits) (default)** estimates the power-law tail |
 | `pl_package="sharp_mp"` | [Slope-MP](#slope-mp) fits the bulk and tail together |
 | `pl_package=["ww", "sharp_mp"]` | Both fits in one row per layer |
@@ -212,23 +212,46 @@ Use `pl_package` to choose one estimator or [compare several](#reading-fit-diagn
 
 ### Shared spectral metrics
 
-Use `describe()` to list layer information. To inspect the spectrum without
-fitting a power law, pass `pl_package=None` by name.
+Use `describe()` to list layers and their dimensions. To inspect weights
+and spectra without fitting a power law, pass `pl_package=None` by name.
 
 ```python
 spectra = watcher.analyze(pl_package=None)
+print(spectra[["name", "weight_mean", "weight_variance", "weight_excess_kurtosis"]])
 print(spectra[["name", "stable_rank", "energy_effective_rank", "energy_rank99"]])
 ```
 
-These columns also appear once per layer when you select one or more fits.
-They use the spectrum before finger correction. With fitting disabled,
-there are no `alpha`, `xmin`, fit status or exponent-dependent columns.
+By default, `enable_stats=True` adds each shared statistic once per row.
+Weight statistics use the matrix entries before normalization and exclude
+biases. Spectral statistics use the full spectrum before finger correction.
+With fitting disabled, the table omits `alpha`, `xmin`, fit status and
+exponent-dependent columns.
 
 <details>
-<summary>Read rank, energy and norm columns</summary>
+<summary>Choose which calculations to run</summary>
+
+| Call | Result in addition to layer metadata |
+| --- | --- |
+| `watcher.analyze()` | Weight and spectral statistics plus the default WWFit results |
+| `watcher.analyze(pl_package=None)` | Weight and spectral statistics |
+| `watcher.analyze(enable_stats=False)` | WWFit results, including exponent-dependent metrics |
+| `watcher.analyze(pl_package=None, enable_stats=False)` | Metadata only, matching `describe()` with the same layer filters |
+
+The last call skips the SVD and updates `get_details()`. An explicitly
+requested fit, plot, vector analysis or other spectral calculation still
+runs the decomposition it needs. The reserved `tail_stats` flag defaults
+to `False`. Setting it to `True` has no effect in 0.9.5.
+
+</details>
+
+<details>
+<summary>Read weight, rank, energy and norm columns</summary>
 
 | Column | Meaning |
 | --- | --- |
+| `weight_mean` | Arithmetic mean of the weight entries |
+| `weight_variance` | Population variance, using the number of entries as the divisor |
+| `weight_excess_kurtosis` | Fourth central moment divided by squared variance, minus three. A Gaussian has zero excess kurtosis. Constant weights give `NaN` |
 | `original_rank` | Number of modes in the input spectrum, including zeros |
 | `matrix_rank` | Numerical rank at WeightWatcher's singular-value tolerance |
 | `rank_deficient` | At least one eigenvalue is at or below 1e-12 times the largest |

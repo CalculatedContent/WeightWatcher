@@ -1151,6 +1151,13 @@ class WWLayer:
         self.columns.append(name)
         self.__dict__[name] = value
         
+    def add_expected_num_evals(self, pool, conv2d_fft):
+        """Use layer dimensions for metadata-only calls, without an SVD."""
+        count = self.M
+        if pool:
+            count = self.num_components if conv2d_fft else self.M * self.rf
+        self.add_column("num_evals", count)
+
     def get_value(self, name):
         """Get value of a column"""
         return self.__dict__[name]
@@ -2962,11 +2969,11 @@ class WeightWatcher:
             else:
                all_evals = np.array(all_evals)
     
-            max_sv = np.max([max_sv, np.max(sv)])
-            min_sv = np.max([min_sv, np.min(sv)])
+            if params.get(ENABLE_STATS, True):
+                max_sv = np.max([max_sv, np.max(sv)])
+                min_sv = np.max([min_sv, np.min(sv)])
+                rank_loss += calc_rank_loss(sv, N)
 
-            rank_loss = rank_loss + calc_rank_loss(sv, N)      
-    
         return np.sort(all_evals), max_sv, min_sv, rank_loss
             
             
@@ -3062,6 +3069,10 @@ class WeightWatcher:
         n_comp = ww_layer.num_components
                                 
         evals, sv_max, sv_min, rank_loss = self.combined_eigenvalues(Wmats, N, M, n_comp, params)
+        ww_layer.evals = evals
+        if not params.get(ENABLE_STATS, True):
+            ww_layer.add_column("num_evals", len(evals))
+            return ww_layer
         
         if params[TOLERANCE]:
             tolerance = params[TOLERANCE]
@@ -3069,7 +3080,6 @@ class WeightWatcher:
             tolerance = WEAK_RANK_LOSS_TOLERANCE
         weak_rank_loss = len(evals[evals<tolerance])
      
-        ww_layer.evals = evals
         ww_layer.add_column("has_esd", True)
         ww_layer.add_column("num_evals", len(evals))
         ww_layer.add_column("sv_max", sv_max)
@@ -3553,7 +3563,9 @@ class WeightWatcher:
                 silverstein_objective='cdf',
                 silverstein_fix_alpha=False,
                 silverstein_onset_l2=0.,
-                all_prefixes=False
+                all_prefixes=False,
+                enable_stats=True,
+                tail_stats=False
                 ):
         """
         Analyze the weight matrices of a model.
@@ -3702,6 +3714,12 @@ class WeightWatcher:
         all_prefixes: bool, default False
            Label every fit, including the default, using POWERLAW_PREFIXES.
            Shared layer fields keep their original names.
+        enable_stats: bool, default True
+           Report weight mean, population variance, excess kurtosis and shared
+           spectral statistics. False skips those calculations. With pl_package=None
+           and no other analysis requested, return layer metadata without an SVD.
+        tail_stats: bool, default False
+           Reserved for future weight-tail diagnostics. Either value has no effect.
 
         silverstein_init: 'full_ad', a mapping or a JSON object. Slope-MP supplies
             missing alpha, fraction, scale (eigenvalue units) and onset_ratio.
@@ -3799,6 +3817,8 @@ class WeightWatcher:
         
         params[PL_PACKAGE] = pl_package
         params[ALL_PREFIXES] = all_prefixes
+        params[ENABLE_STATS] = enable_stats
+        params[TAIL_STATS] = tail_stats
         params[PL_BACKEND] = pl_backend
         params['silverstein_init'] = silverstein_init
         params['silverstein_objective'] = silverstein_objective
@@ -3831,9 +3851,12 @@ class WeightWatcher:
         fits = [(opts, prefixes[pkg]) for pkg, opts in fit_params_by_package.items()]
         self.set_model_(model, base_model)
 
-        #TODO: ? 
-        #  if we want deltas, we can just add the delta="model" in 
-        # 
+        # Vectors have their own reduced SVD. The reserved tail_stats flag
+        # never requests a spectrum or loads the weights of a metadata-only layer.
+        needs_esd = (enable_stats or bool(fits) or params[MP_FIT] or params[RANDOMIZE]
+                     or params[DETX] or params[PLOT])
+        if include_moe_experts and not (needs_esd or vectors):
+            params["describe_moe_metadata"] = not (intra or stacked or peft or self.base_model is not None)
         layer_iterator = self.make_layer_iterator(model=self.model, layers=layers, params=params, base_model=self.base_model)     
         
         details = pd.DataFrame(columns=[])
@@ -3842,24 +3865,30 @@ class WeightWatcher:
             if not ww_layer.skipped and ww_layer.has_weights:
                 logger.debug("LAYER: {} {}  : {}".format(ww_layer.layer_id, ww_layer.the_type, type(ww_layer.framework_layer)))
                 
-                # maybe not necessary
-                self.apply_normalize_Wmats(ww_layer, params)
-                
-                # TODO: dd apply_fft
-               
-                if params[FFT]:
-                     self.apply_FFT(ww_layer, params)
-                    
-                self.apply_esd(ww_layer, params)
-                
-                
+                if enable_stats:
+                    self.apply_weight_statistics(ww_layer, params)
+                if needs_esd or vectors:
+                    self.apply_normalize_Wmats(ww_layer, params)
+                    if params[FFT]:
+                        self.apply_FFT(ww_layer, params)
+                if needs_esd:
+                    self.apply_esd(ww_layer, params)
+                else:
+                    ww_layer.add_expected_num_evals(pool, conv2d_fft)
+
                 if ww_layer.evals is not None:
-                    self.apply_spectral_methods(ww_layer, params)
+                    if enable_stats:
+                        self.apply_spectral_methods(ww_layer, params)
+                        log_scale = ww_layer.log_spectral_norm
+                    elif fits:
+                        # alpha_weighted belongs to the fit even with shared stats off.
+                        largest = np.max(ww_layer.evals)
+                        log_scale = np.log10(largest) if largest > 0 else np.nan
                     if not fits and params[PLOT]:
                         self.apply_plot_esd(ww_layer, params)
                     for fit_params, prefix in fits:
                         self.apply_powerlaw(ww_layer, fit_params, prefix=prefix)
-                        _add_alpha_metrics(ww_layer, ww_layer.log_spectral_norm, prefix)
+                        _add_alpha_metrics(ww_layer, log_scale, prefix)
                     if params[MP_FIT]:
                         logger.debug("MP Fitting Layer: {} {} ".format(ww_layer.layer_id, ww_layer.name)) 
                         self.apply_mp_fit(ww_layer, random=False, params=params)
@@ -3868,11 +3897,6 @@ class WeightWatcher:
                         logger.debug("Computing and Plotting Deltas: {} {} ".format(ww_layer.layer_id, ww_layer.name)) 
                         self.apply_plot_deltaEs(ww_layer, random=False, params=params, prefix=primary_prefix)
                     
-                    if params[VECTORS]:# and params[PLOT]:
-                        logger.debug("Computing and Plotting Vector Localization Metrics: {} {} ".format(ww_layer.layer_id, ww_layer.name)) 
-                        self.apply_analyze_eigenvectors(ww_layer, params=params, prefix=primary_prefix)
-
-                        
                     if params[RANDOMIZE]:# params['mp_fit']:
                         logger.debug("Randomizing Layer: {} {} ".format(ww_layer.layer_id, ww_layer.name))
                         self.apply_random_esd(ww_layer, params)
@@ -3889,10 +3913,9 @@ class WeightWatcher:
                         for fit_params, prefix in fits or [(params, "")]:
                             self.apply_detX(ww_layer, params=fit_params, prefix=prefix)
 
-                # TODO: add find correlation traps here
-                                
-                # issue 137 (moved code here)
-                # details = details.append(ww_layer.get_row(), ignore_index=True)
+                if params[VECTORS]:
+                    self.apply_analyze_eigenvectors(ww_layer, params=params, prefix=primary_prefix)
+
                 data = pd.DataFrame.from_records(ww_layer.get_row() , index=[0])
                 details = pd.concat([details,data], ignore_index=True)
 
@@ -4989,23 +5012,9 @@ class WeightWatcher:
         layer_iterator = self.make_layer_iterator(model=self.model, layers=layers, params=params, base_model=self.base_model)     
         details = pd.DataFrame(columns=[])
            
-        num_all_evals = 0
         for ww_layer in layer_iterator:
             if not ww_layer.skipped and ww_layer.has_weights:
-                #logger.debug("LAYER TYPE: {} {}  layer type {}".format(ww_layer.layer_id, ww_layer.the_type, type(ww_layer.framework_layer)))
-                #logger.debug("layer_id {} weights shape : {}  max size {}".format(ww_layer.layer_id,ww_layer.weights.shape, params['max_evals']))
-                if not pool:
-                    num_evals = ww_layer.M
-                elif conv2d_fft:
-                    num_evals = ww_layer.num_components
-                else:
-                    num_evals = ww_layer.M * ww_layer.rf
-                    
-
-                num_all_evals += num_evals    
-                ww_layer.add_column('num_evals', num_evals)
-                # issue 137
-                #details = details.append(ww_layer.get_row(), ignore_index=True)
+                ww_layer.add_expected_num_evals(pool, conv2d_fft)
                 data = pd.DataFrame.from_records(ww_layer.get_row() , index=[0])
                 details = pd.concat([details,data], ignore_index=True)
 
@@ -5107,8 +5116,9 @@ class WeightWatcher:
             
         try:
             packages = _powerlaw_packages(params[PL_PACKAGE])
-            if not isinstance(params.get(ALL_PREFIXES, False), (bool, np.bool_)):
-                raise ValueError("Invalid all_prefixes. Use True or False.")
+            for flag in (ALL_PREFIXES, ENABLE_STATS, TAIL_STATS):
+                if not isinstance(params.get(flag, False), (bool, np.bool_)):
+                    raise ValueError(f"Invalid {flag}. Use True or False.")
             if not packages:
                 if params.get(FIX_FINGERS) or params.get(XMAX) is not None or params.get(XMIN_MAX) is not None:
                     raise ValueError("Cannot use fix_fingers, xmax or xmin_max with pl_package=None.")
@@ -5997,6 +6007,15 @@ class WeightWatcher:
         self.apply_spectral_methods(ww_layer, params)
         if hasattr(ww_layer, "alpha"):
             _add_alpha_metrics(ww_layer, ww_layer.log_spectral_norm, "")
+        return ww_layer
+
+    def apply_weight_statistics(self, ww_layer, params=None):
+        """Measure each row's unnormalized weights once, excluding biases."""
+        matrices = ww_layer.Wmats
+        if params and params.get(CONV2D_FFT) and ww_layer.the_type == LAYER_TYPE.CONV2D:
+            matrices = ww_layer.weights
+        for key, value in weight_statistics(matrices).items():
+            ww_layer.add_column(key, value)
         return ww_layer
 
     def apply_spectral_methods(self, ww_layer, params=None):

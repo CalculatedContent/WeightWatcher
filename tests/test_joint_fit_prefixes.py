@@ -17,7 +17,7 @@ OPTS = dict(min_evals=12, svd_method="accurate", plot=False, savefig=False)
 
 @pytest.mark.parametrize("packages", [
     [], (), ["ww", "ww"], ["ww", "unknown"], [""], [None], [123],
-    "unknown", None, {"ww", "sharp_mp"}, [["ww"]], np.array("ww"),
+    "unknown", {"ww", "sharp_mp"}, [["ww"]], np.array("ww"),
     np.array([]), np.array([["sharp_mp", "ww"]]), np.array(["ww", "ww"]),
 ])
 def test_invalid_estimator_selection_stops_before_model_access(packages):
@@ -239,15 +239,16 @@ def test_shared_metrics_require_no_fit_and_run_once_per_layer():
     layer = api.WWLayer(api.FrameworkLayer(None, 1, "demo"), make_weights=False)
     layer.N = 3
     layer.evals = np.array([1., 4., 9.])
-    watcher.apply_norm_metrics(layer)
+    watcher.apply_spectral_methods(layer)
     shared = {"norm", "log_norm", "spectral_norm", "log_spectral_norm", "matrix_rank",
-              "entropy", "stable_rank"}
+              "entropy", "stable_rank", "original_rank", "rank_deficient", "energy_effective_rank",
+              "energy_rank99", "rank_collapse"}
     assert set(layer.columns) == shared
     assert layer.norm == 14 and layer.spectral_norm == 9
     assert layer.stable_rank == pytest.approx(14 / 9)
 
     plain = watcher.analyze(**OPTS)
-    with patch.object(watcher, "apply_norm_metrics", wraps=watcher.apply_norm_metrics) as metrics:
+    with patch.object(watcher, "apply_spectral_methods", wraps=watcher.apply_spectral_methods) as metrics:
         both = watcher.analyze(pl_package=["ww", "sharp_mp"], all_prefixes=True, **OPTS)
     assert metrics.call_count == len(plain)
     shared.update(["rank_loss", "weak_rank_loss", "lambda_max", "sv_min", "sv_max", "num_evals"])
@@ -256,3 +257,45 @@ def test_shared_metrics_require_no_fit_and_run_once_per_layer():
         assert not {prefix + key for key in shared}.intersection(both)
     for prefix in ("ww_mle_", "slp_mp_"):
         assert {prefix + "alpha_weighted", prefix + "log_alpha_norm"} <= set(both)
+
+
+@pytest.mark.parametrize("labels", [False, True])
+def test_none_runs_shared_spectrum_without_fitting_or_stale_columns(labels):
+    watcher = ww.WeightWatcher(model=_model("sharp_mp"))
+    assert ww.WeightWatcher.valid_params({**ww.DEFAULT_PARAMS, ww.PL_PACKAGE: None})
+    default = watcher.analyze(**OPTS)
+    multiple = watcher.analyze(pl_package=["ww", "sharp_mp"], all_prefixes=labels, **OPTS)
+    with patch.object(watcher, "apply_powerlaw", side_effect=AssertionError("unexpected fit")), \
+            patch.object(watcher, "fit_powerlaw", side_effect=AssertionError("unexpected fit")), \
+            patch.object(watcher, "apply_spectral_methods", wraps=watcher.apply_spectral_methods) as metrics:
+        shared = watcher.analyze(pl_package=None, all_prefixes=labels, **OPTS)
+    assert metrics.call_count == len(default)
+    assert not any(key.endswith(("alpha", "alpha_weighted", "log_alpha_norm", "xmin",
+                                 "status", "warning", "num_pl_spikes")) for key in shared)
+    assert not {"sigma", "D", "xmax"}.intersection(shared)
+    assert {"norm", "spectral_norm", "entropy", "stable_rank", "matrix_rank"} <= set(shared)
+    for frame in (default, multiple, watcher.get_details()):
+        pd.testing.assert_frame_equal(shared, frame[shared.columns])
+    assert not any("alpha" in key for key in watcher.get_summary())
+    pd.testing.assert_frame_equal(default, watcher.analyze(**OPTS))
+
+
+def test_none_preserves_independent_analyses_and_leaves_modes_unclassified():
+    watcher = watcher_for(np.pad(np.diag(np.sqrt(mixture_fixture())), ((0, 0), (0, 64))))
+    with patch.object(watcher, "apply_powerlaw", side_effect=AssertionError("unexpected fit")):
+        result = watcher.analyze(pl_package=None, ERG=True, vectors=True, **OPTS)
+        modes = watcher.analyze_vectors(pl_package=None, **OPTS)
+    assert "num_ERG_spikes" in result and "ERG_gap" not in result
+    assert "num_vector_modes" in result and "num_tail_vector_modes" not in result
+    assert modes.region.eq("unclassified").all() and modes.xmin.isna().all()
+
+
+@pytest.mark.parametrize("options", [
+    {"fix_fingers": True}, {"xmax": -1}, {"fit": "TPL"}, {"pl_backend": "gpu"},
+    {"xmin_max": 2.}, {"silverstein_init": "full_ad"},
+])
+def test_none_rejects_fit_options_before_loading_model(options):
+    watcher = ww.WeightWatcher()
+    with patch.object(watcher, "set_model_") as load, pytest.raises(ValueError, match="pl_package"):
+        watcher.analyze(pl_package=None, **options)
+    load.assert_not_called()

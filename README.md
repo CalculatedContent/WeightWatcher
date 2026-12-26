@@ -185,6 +185,7 @@ Use `pl_package` to choose one estimator or [compare several](#reading-fit-diagn
 | Option | What you get |
 | --- | --- |
 | `traps=True` | [Correlation traps](#correlation-traps) per layer (`num_traps`) |
+| `pl_package=None` | [Shared spectral metrics](#shared-spectral-metrics) without fitting a power law |
 | `pl_package="ww"` | **[WWFit MLE](#power-law-fits) (default)** estimates the power-law tail |
 | `pl_package="sharp_mp"` | [Slope-MP](#slope-mp) fits the bulk and tail together |
 | `pl_package=["ww", "sharp_mp"]` | Both fits in one row per layer |
@@ -206,6 +207,43 @@ Use `pl_package` to choose one estimator or [compare several](#reading-fit-diagn
 <summary>Version and documentation links</summary>
 
 **WeightWatcher 0.9.5** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
+
+</details>
+
+### Shared spectral metrics
+
+Use `describe()` to list layer information. To inspect the spectrum without
+fitting a power law, pass `pl_package=None` by name.
+
+```python
+spectra = watcher.analyze(pl_package=None)
+print(spectra[["name", "stable_rank", "energy_effective_rank", "energy_rank99"]])
+```
+
+These columns also appear once per layer when you select one or more fits.
+They use the spectrum before finger correction. With fitting disabled,
+there are no `alpha`, `xmin`, fit status or exponent-dependent columns.
+
+<details>
+<summary>Read rank, energy and norm columns</summary>
+
+| Column | Meaning |
+| --- | --- |
+| `original_rank` | Number of modes in the input spectrum, including zeros |
+| `matrix_rank` | Numerical rank at WeightWatcher's singular-value tolerance |
+| `rank_deficient` | At least one eigenvalue is at or below 1e-12 times the largest |
+| `energy_effective_rank` | exp(−Σ p log p), with p equal to each eigenvalue divided by the full trace |
+| `energy_rank99` | Fewest leading modes needed to retain 99% of the trace |
+| `rank_collapse` | Effective rank at or below 10% of the mode count, a concentration heuristic for one checkpoint |
+
+For a zero spectrum both energy ranks are zero. These flags do not filter
+the fit. For an ordinary weight matrix, `norm` is the sum of squared singular
+values and `spectral_norm` is the largest squared singular value. Their ratio
+is `stable_rank`.
+
+Use `traps=True` separately to request trap counts. Without a power-law fit,
+`ERG=True` reports the Frobenius-normalized crossing and omits the tail gap.
+Vector summaries remain available without a bulk/tail split.
 
 </details>
 
@@ -281,8 +319,8 @@ The primary fit sets the vector cutoff when `vectors=True`.
 
 Only `analyze()` accepts multiple estimators. Pass distinct names in a
 nonempty list, tuple or one-dimensional NumPy array. Shared options must
-work with every selected estimator. For `analyze_vectors()` and
-`fit_powerlaw()`, pass one name.
+work with every selected estimator. `analyze_vectors()` takes one name or
+`None` to skip fitting. `fit_powerlaw()` takes one estimator name.
 
 </details>
 
@@ -634,18 +672,13 @@ closely with the observed spectrum.
   This reduced-rank approximation uses the retained count divided by the
   larger matrix dimension for q. KS and the population fraction refer to
   that conditional spectrum. The original ESD stays intact.
-- In Silverstein output, `silverstein_original_rank` is the smaller matrix
-  dimension. `silverstein_fit_rank`, `silverstein_excluded_modes` and
-  `silverstein_resolution_cutoff` describe the fit sample. Excluded modes
-  count only the small eigenvalues, separately from `silverstein_omitted_top`.
-- `silverstein_rank_deficient` flags any unresolved mode in the original
-  spectrum. `silverstein_energy_effective_rank` is exp(−sum p log p) with
-  p equal to each eigenvalue divided by the full trace. For zero trace it
-  is zero. `silverstein_energy_rank99` counts leading modes carrying 99%
-  of that trace. `silverstein_rank_collapse` flags effective rank at or below
-  10% of the original dimension. This heuristic measures concentration at a
-  single checkpoint. It neither establishes rank loss during training nor
-  controls which modes enter the fit.
+- `silverstein_fit_rank`, `silverstein_excluded_modes` and
+  `silverstein_resolution_cutoff` describe the resolved sample. Excluded
+  modes count only the small eigenvalues, separately from `silverstein_omitted_top`.
+- In the DataFrame use the [shared spectral metrics](#shared-spectral-metrics)
+  for the original spectrum. For example, read `energy_rank99` in place of
+  `silverstein_energy_rank99`. The direct `silverstein_details` dictionary
+  keeps its original keys for compatibility.
 
 With ERG enabled, both joint estimators report:
 

@@ -64,6 +64,8 @@ mpl_logger.setLevel(logging.WARNING)
 
 def _powerlaw_packages(value):
     """Normalize scalar and ordered estimator inputs without mutating the caller."""
+    if value is None:
+        return ()
     if isinstance(value, str):
         return (value,)
     if isinstance(value, np.ndarray):
@@ -3238,8 +3240,10 @@ class WeightWatcher:
             original = un_rescale_eigenvalues(evals, Wscale)
             spikes = getattr(ww_layer, prefix + 'num_pl_spikes', np.nan)
             gap = detX_num - spikes if getattr(ww_layer, prefix + 'status', None) != FAILED else np.nan
-            values = dict(detX_num=detX_num, num_ERG_spikes=detX_num, ERG_gap=gap,
+            values = dict(detX_num=detX_num, num_ERG_spikes=detX_num,
                           detX_val=original[detX_idx], detX_val_unrescaled=cutoff)
+            if params.get(PL_PACKAGE) is not None:
+                values['ERG_gap'] = gap
             if plot:
                 log_evals = np.log10(evals[evals > EVALS_THRESH])
                 log_cut = np.log10(cutoff)
@@ -3265,7 +3269,6 @@ class WeightWatcher:
         return ww_layer
     
     
-    # Not used yet
     def apply_plot_esd(self, ww_layer, params=None):
         """Plot the ESD on regular and log scale.  Only used when powerlaw fit not called"""
                     
@@ -3279,7 +3282,7 @@ class WeightWatcher:
         plt.show(); plt.clf()
         
         plt.title(name)
-        plt.hist(np.log10(evals), bins=100)
+        plt.hist(np.log10(evals[evals > 0]), bins=100)
         plt.show(); plt.clf()
             
         return ww_layer
@@ -3339,6 +3342,8 @@ class WeightWatcher:
             details_key = ('silverstein_details' if pl_package == SILVERSTEIN_POWERLAW_PACKAGE
                            else 'sharp_mp_details')
             if pl_package == SILVERSTEIN_POWERLAW_PACKAGE:
+                # Shared diagnostics were computed once before any clipping trial.
+                fit_options['include_spectral'] = False
                 fit_options['silverstein_init'] = params.get('silverstein_init')
                 fit_options['silverstein_objective'] = params.get('silverstein_objective', 'cdf')
                 fit_options['silverstein_fix_alpha'] = params.get('silverstein_fix_alpha', False)
@@ -3676,7 +3681,8 @@ class WeightWatcher:
            Start layer id counter at 0 or 1
            Only can be reset for PyTorch models, used when the layer_id=0 is undesirable
            
-        pl_package: 'ww' (default) | 'sharp_mp' | 'powerlaw' | 'silverstein' | sequence
+        pl_package: 'ww' (default) | 'sharp_mp' | 'powerlaw' | 'silverstein' | sequence | None
+           None skips all power-law fits and their dependent columns.
            'sharp_mp' fits the MP bulk and Pareto tail together using Slope-MP.
            It requires one complete matrix ESD (at least 12 positive modes)
            and estimates the tail onset and effective MP aspect ratio jointly.
@@ -3808,7 +3814,9 @@ class WeightWatcher:
         packages = _powerlaw_packages(pl_package)
         # The iterator validates its scalar package again. Pass method-specific
         # options only to that estimator, even when it runs as an additional fit.
-        primary = DEFAULT_POWERLAW_PACKAGE if DEFAULT_POWERLAW_PACKAGE in packages else packages[0]
+        primary = next(iter(packages), None)
+        if DEFAULT_POWERLAW_PACKAGE in packages:
+            primary = DEFAULT_POWERLAW_PACKAGE
         fit_params_by_package = {pkg: {**params, PL_PACKAGE: pkg} for pkg in packages}
         for package, fit_params in fit_params_by_package.items():
             if package != SILVERSTEIN_POWERLAW_PACKAGE:
@@ -3816,10 +3824,10 @@ class WeightWatcher:
             elif silverstein_init is not None:
                 from .WW_silverstein import validate_init
                 fit_params['silverstein_init'] = validate_init(silverstein_init)
-        params = fit_params_by_package[primary]
+        params = fit_params_by_package.get(primary, params)
         prefixes = {pkg: self.set_powerlaw_prefix(opts, primary=primary)
                     for pkg, opts in fit_params_by_package.items()}
-        primary_prefix = prefixes[primary]
+        primary_prefix = prefixes.get(primary, "")
         fits = [(opts, prefixes[pkg]) for pkg, opts in fit_params_by_package.items()]
         self.set_model_(model, base_model)
 
@@ -3846,7 +3854,9 @@ class WeightWatcher:
                 
                 
                 if ww_layer.evals is not None:
-                    self.apply_norm_metrics(ww_layer, params)
+                    self.apply_spectral_methods(ww_layer, params)
+                    if not fits and params[PLOT]:
+                        self.apply_plot_esd(ww_layer, params)
                     for fit_params, prefix in fits:
                         self.apply_powerlaw(ww_layer, fit_params, prefix=prefix)
                         _add_alpha_metrics(ww_layer, ww_layer.log_spectral_norm, prefix)
@@ -3875,9 +3885,9 @@ class WeightWatcher:
                         
                     if params[DETX]:
                         logger.debug("Finding detX constaint: {} {} ".format(ww_layer.layer_id, ww_layer.name)) 
-                        for fit_params, prefix in fits:
+                        # The Frobenius-normalized rank exists without a tail fit.
+                        for fit_params, prefix in fits or [(params, "")]:
                             self.apply_detX(ww_layer, params=fit_params, prefix=prefix)
-
 
                 # TODO: add find correlation traps here
                                 
@@ -5099,6 +5109,11 @@ class WeightWatcher:
             packages = _powerlaw_packages(params[PL_PACKAGE])
             if not isinstance(params.get(ALL_PREFIXES, False), (bool, np.bool_)):
                 raise ValueError("Invalid all_prefixes. Use True or False.")
+            if not packages:
+                if params.get(FIX_FINGERS) or params.get(XMAX) is not None or params.get(XMIN_MAX) is not None:
+                    raise ValueError("Cannot use fix_fingers, xmax or xmin_max with pl_package=None.")
+                if params.get(FIT) not in (PL, POWER_LAW) or params.get(PL_BACKEND, 'cpu') != 'cpu':
+                    raise ValueError("Cannot select a fit or pl_backend with pl_package=None.")
             if params.get("silverstein_init") is not None and SILVERSTEIN_POWERLAW_PACKAGE not in packages:
                 raise ValueError("silverstein_init requires pl_package='silverstein'")
         except ValueError as error:
@@ -5443,7 +5458,7 @@ class WeightWatcher:
 
     def _silverstein_result(self, evals, fit, error, omit, plot, layer_name,
                             plot_id, savedir, savefig, details, init=None,
-                            objective='cdf', fix_alpha=False, onset_l2=0.):
+                            objective='cdf', fix_alpha=False, onset_l2=0., include_spectral=True):
         """Adapt the correlated population fit without relabeling its onset."""
         from .WW_silverstein import NoValidStarts, _rank_profile
 
@@ -5487,7 +5502,7 @@ class WeightWatcher:
         failed = (-1, -1, -1, -1, -1, np.nan, -1, 0, -1, FAILED, '')
         try:
             # Retain rank diagnostics even when initialization or optimization fails.
-            sample, profile = _rank_profile(evals, omit)
+            sample, profile = _rank_profile(evals, omit, include_spectral=include_spectral)
             details.update({'silverstein_' + key: value for key, value in profile.items()})
         except (ValueError, FloatingPointError, OverflowError) as exc:
             if error is None:
@@ -5544,7 +5559,7 @@ class WeightWatcher:
                      matrix_shape=None, sharp_mp_details=None,
                      silverstein_details=None, pl_backend='cpu', silverstein_init=None,
                      silverstein_objective='cdf', silverstein_fix_alpha=False,
-                     silverstein_onset_l2=0.):
+                     silverstein_onset_l2=0., *, include_spectral=True):
         """Fit a spectrum of squared singular values.
 
         The default MLE needs no matrix shape. For Slope-MP, supply
@@ -5552,9 +5567,12 @@ class WeightWatcher:
         fix_fingers=True and 'clip_xmax' select the same optional refit.
         The joint estimators require the full spectrum and automatic onset.
         For manual omissions pass a nonzero integer xmax instead.
+        Direct Silverstein diagnostics include the original spectrum's rank
+        statistics. The layer visitor sets include_spectral=False because
+        apply_spectral_methods already computed them for the complete layer.
         """
 
-        if isinstance(pl_package, (list, tuple, np.ndarray)):
+        if pl_package is None or isinstance(pl_package, (list, tuple, np.ndarray)):
             raise ValueError("fit_powerlaw requires one pl_package. Use analyze() for multiple estimators.")
         if silverstein_init is not None:
             if pl_package != SILVERSTEIN_POWERLAW_PACKAGE:
@@ -5576,6 +5594,8 @@ class WeightWatcher:
                 options['silverstein_options'] = dict(
                     init=silverstein_init, objective=silverstein_objective,
                     fix_alpha=silverstein_fix_alpha, onset_l2=silverstein_onset_l2)
+                if not include_spectral:
+                    options['silverstein_options']['include_spectral'] = False
             # The same dispatcher fits the baseline and every clipped candidate.
             # Only the selected result reaches plotting, layer metrics and ERG.
             fit = raw = error = None
@@ -5973,6 +5993,13 @@ class WeightWatcher:
     
     
     def apply_norm_metrics(self, ww_layer, params=None):
+        """Compatibility entry point for callers of the original visitor."""
+        self.apply_spectral_methods(ww_layer, params)
+        if hasattr(ww_layer, "alpha"):
+            _add_alpha_metrics(ww_layer, ww_layer.log_spectral_norm, "")
+        return ww_layer
+
+    def apply_spectral_methods(self, ww_layer, params=None):
         """Compute shared spectral metrics once, independently of any power-law fit."""
         evals = ww_layer.evals
         norm = np.sum(evals)
@@ -5995,6 +6022,8 @@ class WeightWatcher:
         ww_layer.add_column(METRICS.STABLE_RANK, stable_rank)
         ww_layer.add_column(METRICS.MATRIX_RANK, hard_rank)
         ww_layer.add_column(METRICS.MATRIX_ENTROPY, entropy)
+        for key, value in spectral_rank_metrics(evals).items():
+            ww_layer.add_column(key, value)
 
         return ww_layer
     
@@ -6031,10 +6060,10 @@ class WeightWatcher:
         eqn = r"$\log_{10}\Delta(\lambda)$"
         plt.scatter(x,logDeltaEs, color=color, marker='.')
         
-        if not random:
+        if not random and hasattr(ww_layer, prefix + "xmin"):
             idx = np.searchsorted(evals, getattr(ww_layer, prefix + "xmin"), side="left")
             plt.axvline(x=idx, color='red', label=r'$\lambda_{xmin}$')
-        else:
+        elif random:
             idx = np.searchsorted(evals, bulk_max, side="left")        
             plt.axvline(x=idx, color='red', label=r'$\lambda_{+}$')
 
@@ -6635,13 +6664,16 @@ class WeightWatcher:
         U and V refer to the rows and columns of each matrix in Wmats,
         respectively (after WeightWatcher's framework-specific extraction).
         By default MLE estimates the cutoff between bulk and tail.
-        Use pl_package="sharp_mp" for Slope-MP or fit_tail=False to skip fitting.
+        Use pl_package="sharp_mp" for Slope-MP. Both fit_tail=False and
+        pl_package=None skip fitting.
         With fit_tail=True the finger and xmax options match analyze().
         Optional absolute entropy thresholds are a mapping with keys 'u'
         and/or 'v'; these are not dimension-calibrated significance tests.
         """
         if isinstance(pl_package, (list, tuple, np.ndarray)):
             raise ValueError("analyze_vectors requires one pl_package. Use analyze() for multiple estimators.")
+        if pl_package is None:
+            fit_tail = False
         if not fit_tail and (fix_fingers or xmax is not None):
             raise ValueError("Invalid option: fix_fingers and xmax require fit_tail=True.")
         params = DEFAULT_PARAMS.copy()

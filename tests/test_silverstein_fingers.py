@@ -82,7 +82,7 @@ def test_high_threshold_keeps_real_untrimmed_silverstein_fit(spectrum):
     assert row.num_fingers == row.silverstein_omitted_top == 0
     assert row.raw_alpha == row.alpha == row.silverstein_population_alpha
     assert row.xmax == pytest.approx(spectrum.max(), rel=1e-6)
-    assert row.silverstein_fit_rank == row.silverstein_original_rank == SHAPE[0]
+    assert row.silverstein_fit_rank == row.original_rank == SHAPE[0]
     assert row.D == row.silverstein_cdf_ks
     assert row.num_pl_spikes == row.silverstein_population_k
     assert row.silverstein_init_source == "explicit" and row.silverstein_n_starts == 1

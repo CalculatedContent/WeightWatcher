@@ -2014,7 +2014,7 @@ class Test_VGG11_noModel(Test_Base):
         details = self.watcher.analyze(model=self.model, layers=[self.fc2_layer], pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -3167,7 +3167,7 @@ class Test_VGG11_Base(Test_Base):
         details = self.watcher.analyze(pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -3181,7 +3181,7 @@ class Test_VGG11_Base(Test_Base):
         details = self.watcher.analyze(model=self.model, pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -5290,10 +5290,12 @@ class Test_Pandas(Test_Base):
 
     def test_column_names_analyze(self):
         expected_columns = ['layer_id', 'name', 'D',  'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'entropy', 'has_esd',
+                            'alpha_weighted', 'energy_effective_rank', 'energy_rank99',
+                            'entropy', 'has_esd',
                             'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
                             'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_pl_spikes', 'rank_loss', 'rf', 'sigma',
+                            'num_pl_spikes', 'original_rank', 'rank_collapse',
+                            'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
                             'xmax', 'xmin']
 
@@ -5321,10 +5323,12 @@ class Test_Pandas(Test_Base):
 
     def test_column_names_analyze_fix_fingers(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'entropy', 'has_esd',
+                            'alpha_weighted', 'energy_effective_rank', 'energy_rank99',
+                            'entropy', 'has_esd',
                             'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
                             'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_fingers', 'num_pl_spikes', 'rank_loss',  'raw_alpha','rf', 'sigma',
+                            'num_fingers', 'num_pl_spikes', 'original_rank', 'rank_collapse',
+                            'rank_deficient', 'rank_loss',  'raw_alpha','rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
                             'xmax', 'xmin']
 
@@ -5340,9 +5344,11 @@ class Test_Pandas(Test_Base):
         expected_columns = [
             'layer_id', 'name', 'D', 'ERG_gap', 'M', 'N', 'Q', 'alpha',
             'alpha_weighted', 'detX_num', 'detX_val', 'detX_val_unrescaled',
+            'energy_effective_rank', 'energy_rank99',
             'entropy', 'has_esd', 'lambda_max', 'layer_type', 'log_alpha_norm',
             'log_norm', 'log_spectral_norm', 'longname', 'matrix_rank', 'norm',
-            'num_ERG_spikes', 'num_evals', 'num_pl_spikes', 'rank_loss', 'rf',
+            'num_ERG_spikes', 'num_evals', 'num_pl_spikes', 'original_rank', 'rank_collapse',
+            'rank_deficient', 'rank_loss', 'rf',
             'sigma', 'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min',
             'warning', 'weak_rank_loss', 'xmax', 'xmin',
         ]
@@ -5367,12 +5373,14 @@ class Test_Pandas(Test_Base):
 
     def test_column_names_analyze_randomize(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'entropy', 'has_esd',
+                            'alpha_weighted', 'energy_effective_rank', 'energy_rank99',
+                            'entropy', 'has_esd',
                             'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
                             'log_spectral_norm', 'longname', 'matrix_rank', 'max_rand_eval', 'norm',
-                            'num_evals', 'num_pl_spikes', 'num_traps', 'rand_W_scale',
+                            'num_evals', 'num_pl_spikes', 'num_traps', 'original_rank', 'rand_W_scale',
                             'rand_bulk_max', 'rand_bulk_min', 'rand_distance', 'rand_mp_softrank',
-                            'rand_num_spikes', 'rand_sigma_mp', 'rank_loss', 'rf', 'sigma',
+                            'rand_num_spikes', 'rand_sigma_mp', 'rank_collapse',
+                            'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
                             'ww_maxdist', 'ww_softrank', 'xmax', 'xmin']
 
@@ -5383,10 +5391,12 @@ class Test_Pandas(Test_Base):
 
     def test_column_names_analyze_intra(self):
         expected_columns = ['layer_id', 'name', 'D',  'M', 'N', 'Q', 'Xflag', 'alpha',
-                            'alpha_weighted',  'entropy',  'has_esd',
+                            'alpha_weighted', 'energy_effective_rank', 'energy_rank99',
+                            'entropy',  'has_esd',
                             'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
                             'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_pl_spikes', 'rank_loss', 'rf', 'sigma',
+                            'num_pl_spikes', 'original_rank', 'rank_collapse',
+                            'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
                             'xmax', 'xmin']
 
@@ -5397,11 +5407,13 @@ class Test_Pandas(Test_Base):
 
     def test_column_names_analyze_mp_fit(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'W_scale', 'alpha',
-                            'alpha_weighted',  'bulk_max', 'bulk_min', 'entropy',
-                             'has_esd', 'lambda_max', 'layer_type', 'log_alpha_norm',
+                            'alpha_weighted',  'bulk_max', 'bulk_min',
+                            'energy_effective_rank', 'energy_rank99', 'entropy',
+                            'has_esd', 'lambda_max', 'layer_type', 'log_alpha_norm',
                             'log_norm', 'log_spectral_norm', 'longname', 'matrix_rank',
                             'mp_softrank', 'norm', 'num_evals', 'num_pl_spikes',
-                            'num_spikes', 'rank_loss', 'rf', 'sigma', 'sigma_mp', 'spectral_norm',
+                            'num_spikes', 'original_rank', 'rank_collapse',
+                            'rank_deficient', 'rank_loss', 'rf', 'sigma', 'sigma_mp', 'spectral_norm',
                             'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss', 'xmax', 'xmin']
 
         details = self.watcher.analyze(layers=[67], mp_fit=True, pl_package=WW_POWERLAW)

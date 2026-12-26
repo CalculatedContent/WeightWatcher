@@ -14,6 +14,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `analyze(pl_package=None)` computes [shared spectral metrics](./README.md#shared-spectral-metrics) with no power-law fit. `describe()` is unchanged. `analyze_vectors(pl_package=None)` leaves vector modes unclassified.
+- The DataFrame reports `original_rank`, `rank_deficient`, `energy_effective_rank`, `energy_rank99` and `rank_collapse` once per layer, including when fitting is disabled. Use these names in place of the five Silverstein-prefixed columns. Direct Silverstein dictionaries retain their existing keys.
 - `analyze()` accepts a list, tuple or one-dimensional NumPy array of distinct estimators. It computes each layer’s spectrum once and returns all fits in a single row. Each estimator applies finger correction independently.
 - The configured default, when selected, keeps its original columns and sets the vector cutoff. Otherwise the first estimator does. Use `all_prefixes=True` to label every fit with `ww_mle_`, `pl_mle_`, `slp_mp_` or `slv_stn_`, even for a single estimator.
 - `get_summary()` excludes failed fits separately for each estimator’s exponent averages. See the [comparison example](./README.md#reading-fit-diagnostics).

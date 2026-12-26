@@ -454,6 +454,33 @@ def calc_rank_loss(svals, N, tol=None):
     rank = matrix_rank(svals, N, tol=tol) #np.linalg.matrix_rank(W)
     return len(svals) - rank
 
+def spectral_rank_metrics(eigenvalues):
+    """Return rank and trace concentration for the full, untrimmed Gram spectrum."""
+    x = np.asarray(eigenvalues, dtype=np.float64)
+    if x.ndim != 1 or not x.size or np.any(x < 0):
+        raise ValueError("Expected a nonempty, nonnegative spectrum")
+    if not np.isfinite(x).all():
+        # Inverse spectra can have poles at zero. Do not silently drop them.
+        return dict(original_rank=len(x), rank_deficient=np.nan, energy_effective_rank=np.nan,
+                    energy_rank99=np.nan, rank_collapse=np.nan)
+    peak = x.max()
+    if peak > 0:
+        # Normalize before summing to avoid overflow. Keep every positive mode.
+        # WeightWatcher supplies a sorted spectrum. Accept unsorted direct input too.
+        if np.any(x[1:] < x[:-1]):
+            x = np.sort(x)
+        p = x[::-1] / peak
+        p = p[p > 0]
+        p /= p.sum()
+        effective = float(np.exp(-np.dot(p, np.log(p))))
+        rank99 = int(np.searchsorted(np.cumsum(p), .99) + 1)
+    else:
+        effective, rank99 = 0., 0
+    return dict(original_rank=len(x), rank_deficient=bool(x.min() <= peak * 1e-12),
+                energy_effective_rank=effective, energy_rank99=rank99,
+                rank_collapse=effective / len(x) <= .10)
+
+
 def matrix_entropy(svals, N):
     """Matrix entropy of real, computed using the singular values, and the dim N"""
 

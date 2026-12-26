@@ -74,7 +74,12 @@ def test_direct_diagnostics_reach_each_details_row(package, mode):
     pd.testing.assert_frame_equal(watcher.get_details(), details)
     assert details.columns.is_unique and details.layer_id.is_unique
     assert details.status.tolist() == ["success", "failed"]
-    assert required <= set(details.columns)
+    # Direct Silverstein calls retain their historical keys, while analyze
+    # reports these full-spectrum properties once for every method.
+    shared = {f"silverstein_{key}": key for key in ("original_rank", "rank_deficient",
+              "energy_effective_rank", "energy_rank99", "rank_collapse")}
+    assert {shared.get(key, key) for key in required} <= set(details.columns)
+    assert not set(shared).intersection(details)
     other = "silverstein" if package == "sharp_mp" else "sharp_mp"
     assert not any(name.startswith(other + "_") for name in details.columns)
     assert ("num_fingers" in details) == ("raw_alpha" in details) == bool(mode)
@@ -89,9 +94,8 @@ def test_direct_diagnostics_reach_each_details_row(package, mode):
         assert required <= diagnostics.keys()
         row = details.iloc[index]
         assert row.status == result[9] and row.warning == result[10]
-        assert diagnostics.keys() <= set(details.columns)
         for key, value in diagnostics.items():
-            np.testing.assert_equal(row[key], value, err_msg=f"layer {index}: {key}")
+            np.testing.assert_equal(row[shared.get(key, key)], value, err_msg=f"layer {index}: {key}")
         for key, pos in (("alpha", 0), ("xmin", 2), ("xmax", 3), ("D", 4),
                          ("sigma", 5), ("num_pl_spikes", 6)):
             np.testing.assert_equal(row[key], result[pos], err_msg=f"layer {index}: {key}")

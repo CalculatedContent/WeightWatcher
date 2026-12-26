@@ -3593,19 +3593,17 @@ class WeightWatcher:
             Stack all the weight matrices into a single Layer, and analyze
             Can be very slow.
             
-        fix_fingers:  False \'xmin_peak' | 'clip_xmax', default: False 
-            Attempts to fix the fingers / finite-size-effects which sometimes occurs fpr layers with spuriously large alphas
-            Can be very slow.
-            
-            Also, currently only 'xmin_peak' works, and you need to set the top of the xmin range specificalluy
-            
-        xmin_max = None | max eignalvaue in the xmin range
-            Only makes sense to use with fix_fingers= 'xmin_fit'
-            
-        max_fingers: 10 by default, 
-            Only makes sense to use with fix_fingers= 'clip_xmax'
-            Max Number of eigenvalues to clip to find a much smaller alpha
-            
+        fix_fingers: False | True | 'clip_xmax' | 'xmin_peak', default: False
+            True selects 'clip_xmax'. Refit after omitting leading eigenvalues
+            and return raw_alpha and num_fingers. Use 'xmin_peak' only with
+            pl_package='powerlaw'. Joint fits estimate the onset automatically.
+
+        xmin_max: optional upper bound for 'xmin_peak'.
+
+        max_fingers: maximum number of leading modes to try (default 10).
+        finger_thresh: accept the first drop in alpha strictly greater than
+            this value (default 1.0). Leave xmax unset for automatic clipping.
+
         fit:  string, default: 'PL'
             PL (power_law) or TPL (truncated_power_law), E_TPL (extended TPL)
             In principle, we could return both, alpha and the TPL alpha, Lambda
@@ -3648,7 +3646,8 @@ class WeightWatcher:
            alpha and population onset are latent population parameters.
            Both joint fits report old and new ERG gaps when enabled.
            Use 'ww' for the previous maximum likelihood estimator (MLE),
-           including pooled convolution spectra and finger clipping.
+           including pooled convolution spectra. Both joint fits allow
+           fix_fingers=True or 'clip_xmax' and manual xmax separately.
            Use 'powerlaw' for truncated power laws.
 
         silverstein_init: 'full_ad', a mapping or a JSON object. Slope-MP supplies
@@ -3692,8 +3691,6 @@ class WeightWatcher:
             from .WW_silverstein import validate_init
             silverstein_init = validate_init(silverstein_init)
 
-        self.set_model_(model, base_model)    
-        
         if min_size or max_size:
             logger.warning("min_size and max_size options changed to min_evals, max_evals, ignored for now")     
         
@@ -3763,17 +3760,11 @@ class WeightWatcher:
         
         params[PEFT] = peft
         params[INVERSE] = inverse
-
-
-            
-        logger.debug("params {}".format(params))
-        if not WeightWatcher.valid_params(params):
-            msg = "Error, params not valid: \n {}".format(params)
-            logger.error(msg)
-            raise Exception(msg)
+        if not WeightWatcher.valid_params(params, raise_on_error=True):
+            raise ValueError("Error, params not valid. See the preceding validation messages.")
         params = self.normalize_params(params)
-        
-        
+        self.set_model_(model, base_model)
+
         #TODO: ? 
         #  if we want deltas, we can just add the delta="model" in 
         # 
@@ -4952,7 +4943,7 @@ class WeightWatcher:
         return details
 
     @staticmethod
-    def valid_params(params):
+    def valid_params(params, *, raise_on_error=False):
         """Validate the input parameters, return True if valid, False otherwise"""
         
         valid = True        
@@ -5039,33 +5030,57 @@ class WeightWatcher:
             valid = False      
             
             
-        fix_fingers =  params[FIX_FINGERS]
-        max_fingers =  params[MAX_FINGERS]
+        # Validate the selected power-law method before any layer is visited.
+        pl_package = params[PL_PACKAGE]
+        fix_fingers = normalize_fix_fingers(params[FIX_FINGERS])
         xmax = params[XMAX]
-        if fix_fingers:
-            if fix_fingers not in [XMIN_PEAK, CLIP_XMAX]:
-                logger.warning(f"Unknown how to fix fingers {fix_fingers}, deactivating")
-                valid=False
-            elif xmax is not None and xmax is not False and isinstance(xmax,int):
-                logger.warning(f"Can not set fix fingers, with xmax ={xmax}")
-                valid=False
-            else:
-                logger.info("Fixing fingers using  {}".format(fix_fingers))
-                
-            if max_fingers is not None and max_fingers < 1:
-                logger.warning(f"Can not set max fingers < 1, max_fingers={max_fingers}")
-                valid=False
-                
-            
         fit_type = params[FIT]
-        if fit_type not in [PL, TPL, E_TPL, POWER_LAW, TRUNCATED_POWER_LAW]:
-            logger.warning("Unknown fit type {}".format(fit_type))
-            valid = False
-            
-        if fit_type==E_TPL and fix_fingers==CLIP_XMAX:
-            logger.warning(f"E-TPL and fix_fingers ={CLIP_XMAX} can not both be explicitly set")
-            valid = False
-
+        max_fingers = params[MAX_FINGERS]
+        backend = params.get(PL_BACKEND, 'cpu')
+        if pl_package in JOINT_POWERLAW_PACKAGES:
+            try:
+                validate_joint_options(
+                    pl_package, fit=fit_type, fix_fingers=fix_fingers, xmax=xmax,
+                    max_fingers=max_fingers, finger_thresh=params[FINGER_THRESH],
+                    xmin_max=params.get(XMIN_MAX), inverse=params.get(INVERSE),
+                    intra=params.get(INTRA), backend=backend,
+                    fix_alpha=params.get('silverstein_fix_alpha', False))
+            except ValueError:
+                if raise_on_error:
+                    raise
+                return False
+        elif pl_package in (WW_POWERLAW_PACKAGE, POWERLAW_PACKAGE):
+            # Keep the historical WWFit and external powerlaw option sets.
+            reason = None
+            if backend != 'cpu':
+                reason = f"pl_backend={backend!r} requires sharp_mp or silverstein"
+            elif fix_fingers and fix_fingers not in (XMIN_PEAK, CLIP_XMAX):
+                reason = f"unknown fix_fingers={fix_fingers!r}"
+            elif fix_fingers and isinstance(xmax, int) and xmax is not False:
+                reason = f"cannot combine fix_fingers and xmax={xmax!r}"
+            elif fix_fingers and max_fingers is not None and max_fingers < 1:
+                reason = f"max_fingers={max_fingers!r} must be positive"
+            elif fit_type not in (PL, TPL, E_TPL, POWER_LAW, TRUNCATED_POWER_LAW):
+                reason = f"unknown fit={fit_type!r}"
+            elif fit_type == E_TPL and fix_fingers == CLIP_XMAX:
+                reason = "E_TPL uses xmin_peak and cannot be combined with clip_xmax"
+            elif xmax not in (None, XMAX_FORCE) and (not isinstance(xmax, int) or xmax == 0):
+                reason = f"xmax={xmax!r} must be None, 'force' or a nonzero integer"
+            elif pl_package == WW_POWERLAW_PACKAGE:
+                if xmax == XMAX_FORCE or fit_type not in (PL, POWER_LAW):
+                    reason = f"fit={fit_type!r}, xmax={xmax!r} requires pl_package='powerlaw'"
+            if reason:
+                message = f"Invalid option for pl_package={pl_package!r}. {reason}"
+                logger.error(message)
+                if raise_on_error:
+                    raise ValueError(message)
+                return False
+        else:
+            message = f"Invalid option pl_package={pl_package!r}. Choose ww, powerlaw, sharp_mp or silverstein."
+            logger.error(message)
+            if raise_on_error:
+                raise ValueError(message)
+            return False
 
         intra = params[INTRA]
         if intra:
@@ -5077,44 +5092,6 @@ class WeightWatcher:
         if start_ids < 0: #not in [0,1]:
             logger.fatal(f"Layer Ids must start at 0 or 1, start_ids={start_ids}")
             valid = False
-            
-        pl_package = params[PL_PACKAGE]
-        if pl_package not in (POWERLAW_PACKAGE, WW_POWERLAW_PACKAGE) + JOINT_POWERLAW_PACKAGES:
-            logger.fatal(f"Powerlaw Package not valid={pl_package}, default is {DEFAULT_POWERLAW_PACKAGE}")
-            valid = False
-            
-        xmax = params[XMAX]
-        if not isinstance(xmax, int) and xmax not in [False, None, 'force']:
-            logger.fatal(f"xmax must be None or 'force', xmax={xmax}")
-            valid = False
-        elif isinstance(xmax, int) and xmax==0:
-            logger.fatal(f"xmax can not be 0")
-            valid = False
-                            
-        if pl_package==WW_POWERLAW_PACKAGE:
-            if xmax=='force':
-                logger.fatal(f"xmax=force not available if using {PL_PACKAGE}={WW_POWERLAW_PACKAGE}")
-                valid = False
-            if fit_type not in [PL, POWER_LAW]:
-                logger.fatal(f"{PL_PACKAGE} only supports PowerLaw fits, but {FIT}={fit_type}")
-                valid = False
-                
-        from .WW_fit_backends import BACKENDS
-        backend = params.get(PL_BACKEND, 'cpu')
-        if backend not in BACKENDS or (pl_package not in JOINT_POWERLAW_PACKAGES and backend != 'cpu'):
-            logger.warning('Invalid or unsupported power-law fit backend: %s', backend)
-            valid = False
-        if pl_package in JOINT_POWERLAW_PACKAGES:
-            if (fit_type not in [PL, POWER_LAW] or xmax == XMAX_FORCE or
-                    fix_fingers or params.get(XMIN_MAX) is not None or
-                    params.get(INVERSE) or params.get(INTRA)):
-                logger.warning('Joint fits require automatic onset on a complete ESD; '
-                               'fixed/clipped cutoff, forced xmax, inverse and intra are unsupported')
-                valid = False
-        #if ((xmax is None) or (xmax is False) or (xmax!=FORCE) or (isinstance(xmax, int))) and fix_fingers in [XMIN_PEAK, CLIP_XMAX]:
-        #    logger.warning(f"{FIX_FINGERS} ignores xmax = {xmax}" )
-        #    valid = True
-            
             
         inverse = params[INVERSE]
         if inverse:
@@ -5128,7 +5105,8 @@ class WeightWatcher:
     
     def normalize_params(self, params):
         """Reset params to allow some syntactic sugar in the inputs"""
-        
+        params[FIX_FINGERS] = normalize_fix_fingers(params.get(FIX_FINGERS))
+
         fit_type = params[FIT]
         if fit_type==PL:
             params[FIT]=POWER_LAW
@@ -5296,10 +5274,10 @@ class WeightWatcher:
         plt.show(); plt.clf()
         
 
-    def _fit_sharp_mp_powerlaw(self, evals, matrix_shape, xmax, plot, layer_name,
-                               plot_id, savedir, savefig, details, backend='cpu'):
-        """Adapt the Slope-MP fit to the public fit tuple."""
-        from .WW_sharp_mp import fit_sharp_mp, mixture_density
+    def _sharp_mp_result(self, evals, fit, error, omit_top, plot, layer_name,
+                         plot_id, savedir, savefig, details):
+        """Report and plot only the selected Slope-MP fit."""
+        from .WW_sharp_mp import mixture_density
 
         if details is None:
             details = {}
@@ -5316,24 +5294,14 @@ class WeightWatcher:
             "pl_backend_used": "unresolved", "pl_fit_precision": "",
         })
 
-        if xmax is None or xmax is False:
-            omit_top = 0
-        elif (isinstance(xmax, numbers.Integral) and not isinstance(xmax, bool)
-              and xmax != 0):
-            omit_top = abs(int(xmax))
-        else:
-            raise ValueError("sharp_mp xmax must be None or a nonzero integer")
         details["sharp_mp_omitted_top"] = omit_top
         failed = (-1, -1, -1, -1, -1, np.nan, -1, 0, -1, FAILED, "")
-        try:
-            if omit_top > len(evals) / 2:
-                raise ValueError("Cannot omit more than half the spectrum")
-            row = fit_sharp_mp(evals, matrix_shape, omit_top=omit_top, backend=backend)
-        except (ValueError, FloatingPointError, OverflowError) as err:
-            details["sharp_mp_error"] = str(err)
-            logger.warning("Sharp MP fit failed: %s", err)
+        if error is not None:
+            details["sharp_mp_error"] = str(error)
+            logger.warning("Sharp MP fit failed: %s", error)
             return failed
 
+        row = fit.row
         details.update({
             "pl_backend_used": row["fit_backend"], "pl_fit_precision": row["fit_precision"],
             "sharp_mp_converged": row["converged"],
@@ -5351,15 +5319,13 @@ class WeightWatcher:
             "sharp_mp_top_k": row["k"],
         })
 
-        if not row["converged"] or not np.isfinite(row["tail_ks"]):
+        if not fit.valid:
             details["sharp_mp_error"] = ("Solver did not converge" if not row["converged"]
                                          else "Insufficient posterior-selected tail modes")
             logger.warning("Sharp MP fit failed: %s", details["sharp_mp_error"])
             return failed
 
-        alpha = row["alpha"]
-        xmin = row["tail_onset"]
-        D = row["tail_ks"]
+        alpha, xmin, D = fit.alpha, fit.xmin, fit.D
         warning = ""
         if alpha < OVER_TRAINED_THRESH:
             warning = OVER_TRAINED
@@ -5391,14 +5357,14 @@ class WeightWatcher:
 
         # No MLE standard error is reported for a slope estimate. The fitted
         # onset and posterior-selected count are intentionally distinct.
-        return (alpha, -1, xmin, row["xmax"], D, np.nan, row["posterior_k"],
+        return (alpha, -1, xmin, fit.xmax, D, fit.sigma, row["posterior_k"],
                 0, -1, SUCCESS, warning)
 
-    def _fit_silverstein_powerlaw(self, evals, matrix_shape, xmax, plot, layer_name,
-                                  plot_id, savedir, savefig, details, backend='cpu', init=None,
-                                  objective='cdf', fix_alpha=False, onset_l2=0.):
+    def _silverstein_result(self, evals, fit, error, omit, plot, layer_name,
+                            plot_id, savedir, savefig, details, init=None,
+                            objective='cdf', fix_alpha=False, onset_l2=0.):
         """Adapt the correlated population fit without relabeling its onset."""
-        from .WW_silverstein import NoValidStarts, fit_silverstein, _rank_profile
+        from .WW_silverstein import NoValidStarts, _rank_profile
 
         if details is None:
             details = {}
@@ -5436,29 +5402,24 @@ class WeightWatcher:
             'silverstein_omitted_top': 0,
             'pl_backend_used': 'unresolved', 'pl_fit_precision': '',
         })
-        if xmax is None or xmax is False:
-            omit = 0
-        elif isinstance(xmax, numbers.Integral) and not isinstance(xmax, bool) and xmax:
-            omit = abs(int(xmax))
-        else:
-            raise ValueError('silverstein xmax must be None or a nonzero integer')
         details['silverstein_omitted_top'] = omit
         failed = (-1, -1, -1, -1, -1, np.nan, -1, 0, -1, FAILED, '')
         try:
-            # Keep rank diagnostics even if initialization or optimization fails.
+            # Retain rank diagnostics even when initialization or optimization fails.
             sample, profile = _rank_profile(evals, omit)
             details.update({'silverstein_' + key: value for key, value in profile.items()})
-            row = fit_silverstein(evals, matrix_shape, omit_top=omit, backend=backend,
-                                  init=init, objective=objective,
-                                  fix_alpha=fix_alpha, onset_l2=onset_l2)
         except (ValueError, FloatingPointError, OverflowError) as exc:
-            if isinstance(exc, NoValidStarts):
-                for key, value in exc.diagnostics.items():
+            if error is None:
+                error = exc
+        if error is not None:
+            if isinstance(error, NoValidStarts):
+                for key, value in error.diagnostics.items():
                     details['silverstein_' + key] = value
-            details['silverstein_error'] = str(exc)
-            logger.warning('Silverstein fit failed: %s', exc)
+            details['silverstein_error'] = str(error)
+            logger.warning('Silverstein fit failed: %s', error)
             return failed
 
+        row = fit.row
         for key in ('init_source', 'init_raw', 'init_clipped',
                     'alpha_fixed', 'onset_l2', 'penalty_cost', 'data_cost',
                     'alpha_init', 'fraction_init', 'scale_init', 'onset_ratio_init',
@@ -5491,8 +5452,8 @@ class WeightWatcher:
             plt.clf()
         # D is full-spectrum KS, not a tail KS; xmin is the empirical top-k
         # cutoff for vector classification, not the population onset.
-        return (row['alpha'], -1, row['empirical_cutoff'], row['xmax'],
-                row['cdf_ks'], np.nan, row['k'], 0, -1, SUCCESS, '')
+        return (fit.alpha, -1, fit.xmin, fit.xmax, fit.D, fit.sigma,
+                row['k'], 0, -1, SUCCESS, '')
 
     def fit_powerlaw(self, evals, xmin=None, xmax=None, plot=True, layer_name="", layer_id=0, plot_id=0, \
                      sample=False, sample_size=None,  savedir=DEF_SAVE_DIR, savefig=True, \
@@ -5507,39 +5468,53 @@ class WeightWatcher:
 
         The default Slope-MP fit needs the original matrix_shape=(M, N).
         Pass pl_package="ww" for the previous MLE, which needs no shape.
-        
-            if xmin is 
-                'auto' or None, , automatically set this with powerlaw method
-                'peak' , try to set by finding the peak of the ESD on a log scale
-            
-            if xmax is 'auto' or None, xmax = np.max(evals)
-            
-            svd_method = ACCURATE_SVD (to add TRUNCATED_SVD with some cutoff)
-            thresh is a threshold on the evals, to be used for very large matrices with lots of zeros
-            
-                     
-         """
-         
+        fix_fingers=True and 'clip_xmax' select the same optional refit.
+        The joint estimators require the full spectrum and automatic onset.
+        For manual omissions pass a nonzero integer xmax instead.
+        """
+
         if silverstein_init is not None:
             if pl_package != SILVERSTEIN_POWERLAW_PACKAGE:
                 raise ValueError("silverstein_init requires pl_package='silverstein'")
             from .WW_silverstein import validate_init
             silverstein_init = validate_init(silverstein_init)
+        fix_fingers = normalize_fix_fingers(fix_fingers)
         if pl_package in JOINT_POWERLAW_PACKAGES:
+            validate_joint_options(
+                pl_package, fit=fit_type, fix_fingers=fix_fingers, max_fingers=max_fingers,
+                finger_thresh=finger_thresh, xmin=xmin, xmin_max=xmin_max, xmax=xmax,
+                sample=sample, sample_size=sample_size, thresh=thresh, backend=pl_backend,
+                fix_alpha=silverstein_fix_alpha)
             if matrix_shape is None:
                 raise ValueError('matrix_shape is required for joint fits. Supply (M, N) '
                                  'or choose pl_package="ww" for MLE.')
-            if (fit_type not in [PL, POWER_LAW] or xmin not in (None, -1) or
-                    xmin_max is not None or fix_fingers or sample):
-                raise ValueError('Joint fits require automatic onset, no finger clipping or sampling')
+            options = dict(pl_package=pl_package, matrix_shape=matrix_shape, pl_backend=pl_backend)
             if pl_package == SILVERSTEIN_POWERLAW_PACKAGE:
-                return self._fit_silverstein_powerlaw(evals, matrix_shape, xmax, plot,
-                    layer_name, plot_id, savedir, savefig, silverstein_details, backend=pl_backend,
+                options['silverstein_options'] = dict(
                     init=silverstein_init, objective=silverstein_objective,
                     fix_alpha=silverstein_fix_alpha, onset_l2=silverstein_onset_l2)
-            return self._fit_sharp_mp_powerlaw(evals, matrix_shape, xmax, plot,
-                                              layer_name, plot_id, savedir, savefig,
-                                              sharp_mp_details, backend=pl_backend)
+            # The same dispatcher fits the baseline and every clipped candidate.
+            # Only the selected result reaches plotting, layer metrics and ERG.
+            fit = raw = error = None
+            num_fingers = 0
+            try:
+                if fix_fingers == CLIP_XMAX:
+                    fit, num_fingers, raw = fit_clipped_powerlaw(
+                        evals, max_fingers=max_fingers, finger_thresh=finger_thresh, **options)
+                else:
+                    fit = pl_fit(evals, xmax=xmax, **options)
+            except (ValueError, FloatingPointError, OverflowError) as exc:
+                error = exc
+            omitted = num_fingers or abs(int(xmax or 0))
+            args = (evals, fit, error, omitted, plot, layer_name, plot_id, savedir, savefig)
+            if pl_package == SILVERSTEIN_POWERLAW_PACKAGE:
+                result = self._silverstein_result(*args, silverstein_details,
+                                                  **options['silverstein_options'])
+            else:
+                result = self._sharp_mp_result(*args, sharp_mp_details)
+            if raw is not None and result[-2] == SUCCESS:
+                return (*result[:7], num_fingers, raw.alpha, *result[9:])
+            return result
         if pl_backend != 'cpu':
             raise ValueError('pl_backend is only supported for sharp_mp and silverstein')
 
@@ -6598,25 +6573,31 @@ class WeightWatcher:
     def analyze_vectors(self, model=None, layers=[], min_evals=DEFAULT_MIN_EVALS, max_evals=DEFAULT_MAX_EVALS,
                         plot=True, savefig=DEF_SAVE_DIR, channels=None, svd_method=FAST_SVD,
                         pl_package=DEFAULT_POWERLAW_PACKAGE, fit_tail=True, vector_entropy_thresholds=None,
-                        pl_backend='cpu'):
+                        pl_backend='cpu', *, fix_fingers=False, max_fingers=DEFAULT_MAX_FINGERS,
+                        finger_thresh=DEFAULT_FINGER_THRESH, xmax=DEFAULT_XMAX):
         """Return one row per paired singular mode for the selected layers.
 
         U and V refer to the rows and columns of each matrix in Wmats,
         respectively (after WeightWatcher's framework-specific extraction).
         By default Slope-MP estimates the cutoff between bulk and tail.
         Use pl_package="ww" for MLE or fit_tail=False to skip fitting.
+        With fit_tail=True the finger and xmax options match analyze().
         Optional absolute entropy thresholds are a mapping with keys 'u'
         and/or 'v'; these are not dimension-calibrated significance tests.
         """
-        self.set_model_(model)
+        if not fit_tail and (fix_fingers or xmax is not None):
+            raise ValueError("Invalid option: fix_fingers and xmax require fit_tail=True.")
         params = DEFAULT_PARAMS.copy()
         params.update({SAVEFIG: savefig, PLOT: plot, MIN_EVALS: min_evals,
+                       FIX_FINGERS: fix_fingers, MAX_FINGERS: max_fingers,
+                       FINGER_THRESH: finger_thresh, XMAX: xmax,
                        MAX_EVALS: max_evals, CHANNELS_STR: channels, LAYERS: layers,
                        SVD_METHOD: svd_method, PL_PACKAGE: pl_package, PL_BACKEND: pl_backend,
                        'vector_entropy_thresholds': _vector_thresholds(vector_entropy_thresholds)})
-        if not WeightWatcher.valid_params(params):
+        if not WeightWatcher.valid_params(params, raise_on_error=True):
             raise ValueError("Invalid analyze_vectors parameters")
         params = self.normalize_params(params)
+        self.set_model_(model)
         frames = []
         for ww_layer in self.make_layer_iterator(model=self.model, layers=layers, params=params):
             if not ww_layer.skipped and ww_layer.has_weights:

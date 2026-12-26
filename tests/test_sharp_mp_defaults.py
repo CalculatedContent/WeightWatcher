@@ -51,7 +51,7 @@ class TestEstimatorDefaults(unittest.TestCase):
     def test_missing_shape_or_short_spectrum_never_silently_changes_estimator(self):
         watcher = ww.WeightWatcher()
         x = np.geomspace(1., 10., 10)
-        with patch("weightwatcher.weightwatcher.pl_fit") as mle:
+        with patch("weightwatcher.WW_powerlaw.WWFit") as mle:
             with self.assertRaisesRegex(ValueError, "matrix_shape"):
                 watcher.fit_powerlaw(x, plot=False)
             diagnostics = {}

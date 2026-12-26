@@ -12,12 +12,12 @@ from weightwatcher import WeightWatcher, WW_sharp_mp as sharp
 
 
 @pytest.mark.parametrize("options", [
-    dict(inverse=True), dict(intra=True), dict(xmax="force"), dict(fix_fingers="clip_xmax"),
+    dict(inverse=True), dict(intra=True), dict(xmax="force"), dict(fix_fingers="xmin_peak"), dict(fix_fingers="clip_xmax", xmax=-1),
 ])
 def test_unsupported_sharp_options_fail_before_layer_iteration(options):
     watcher = watcher_for(np.eye(32))
     with patch.object(watcher, "make_layer_iterator") as iterate, pytest.raises(
-            Exception, match="params not valid"):
+            ValueError, match="Invalid option"):
         watcher.analyze(pl_package="sharp_mp", plot=False, **options)
     iterate.assert_not_called()
 

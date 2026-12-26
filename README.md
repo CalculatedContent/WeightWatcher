@@ -13,7 +13,8 @@
 **WeightWatcher** compares neural network layers and detects correlation traps
 using only model weights. No training or test data is required.
 
-**New in 0.9.4** · [Slope-MP](#slope-mp) is now the default estimator for `alpha`.
+**New in 0.9.5** · Use `fix_fingers=True` with [Slope-MP](#slope-mp), Silverstein, WWFit or powerlaw.
+Slope-MP remains the default estimator for `alpha`.
 To reproduce the previous maximum likelihood estimate (MLE), use
 `watcher.analyze(pl_package="ww")`.
 
@@ -22,7 +23,7 @@ To reproduce the previous maximum likelihood estimate (MLE), use
 <details>
 <summary>Version and documentation links</summary>
 
-**WeightWatcher 0.9.4** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
+**WeightWatcher 0.9.5** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
 
 </details>
 
@@ -195,7 +196,7 @@ print(fits[["layer_id", "status", "alpha", "xmin", "num_traps", "ERG_gap"]])
 
 ## Power-law fits
 
-In 0.9.4, `analyze()`, `analyze_vectors()` and `fit_powerlaw()` default to
+In 0.9.5, `analyze()`, `analyze_vectors()` and `fit_powerlaw()` default to
 Slope-MP. The fitted cutoff `xmin`, exponent `alpha`, tail count and ERG gap
 can change for the same weights. Use the same estimator across checkpoints.
 
@@ -204,8 +205,8 @@ slope = watcher.analyze()                 # Same as pl_package="sharp_mp"
 mle = watcher.analyze(pl_package="ww")    # WeightWatcher 0.9.3 default
 ```
 
-Choose MLE for pooled Conv2D spectra, inverse or intra-layer analyses, or
-`fix_fingers="clip_xmax"`. For precomputed eigenvalues, supply the original
+Choose MLE for pooled Conv2D spectra or inverse or intra-layer analyses.
+For precomputed eigenvalues, supply the original
 matrix dimensions to Slope-MP. MLE also works without the shape.
 
 ```python
@@ -214,6 +215,35 @@ mle_fit = watcher.fit_powerlaw(evals, pl_package="ww", plot=False)
 ```
 
 Use `watcher.get_summary(details)` for averages across layers.
+
+### Optional finger correction
+
+`fix_fingers=True` is shorthand for `fix_fingers="clip_xmax"` with any
+of the four estimators. The default is `False`. Each call uses one estimator.
+
+```python
+details = watcher.analyze(pl_package="sharp_mp", fix_fingers=True)
+print(details[["raw_alpha", "alpha", "num_fingers", "xmax"]])
+
+# The explicit spelling also works with Silverstein.
+details = watcher.analyze(pl_package="silverstein", fix_fingers="clip_xmax",
+                          max_fingers=3, finger_thresh=1.0)
+```
+
+Slope-MP and Silverstein refit the same spectrum, omitting one more leading
+eigenvalue per trial. The first fit whose exponent drops by more than
+`finger_thresh` (default 1.0) from `raw_alpha` wins. The search stops after
+a valid trial at or below 2 or after `max_fingers` trials (default 10, at
+most half the spectrum). If no trial qualifies, the original fit stands.
+Clipping leaves the weights and original spectrum unchanged. The diagnostics
+and plots describe the selected fit. The joint estimators report the actual
+number omitted in `num_fingers`. WWFit and powerlaw retain their historical
+counting convention.
+
+For both joint estimators, choose either automatic correction or a manual
+integer `xmax` such as `-2`. Automatic clipping requires a free exponent.
+Use `pl_package="powerlaw"` for `xmin_peak`, forced `xmax` and truncated
+fits. Incompatible options raise a `ValueError` before layer analysis.
 
 <a id="sharp-mp"></a>
 
@@ -255,7 +285,7 @@ at least two posterior-selected modes. If a layer fails, `status` is
 failed fits from exponent averages. WeightWatcher never substitutes an MLE fit.
 
 Slope-MP does not support pooled or partial spectra, fixed onset,
-`xmax="force"`, automatic finger clipping, sampling, inverse or intra-layer
+`xmax="force"`, `fix_fingers="xmin_peak"`, sampling, inverse or intra-layer
 spectra, or truncated power laws.
 
 </details>
@@ -312,8 +342,8 @@ print(details[["status", "alpha", "silverstein_alpha_center",
 
 #### How the fit starts
 
-By default, Silverstein calls Slope-MP once on the retained eigenvalues of each
-matrix, after any `xmax` omission. Slope-MP supplies four initial estimates.
+By default, Silverstein calls Slope-MP once per fit on the retained eigenvalues
+after any manual or automatic omission. Slope-MP supplies four initial estimates.
 The Silverstein solver refits them using the actual retained aspect ratio.
 It needs no singular vectors or extra SVD.
 

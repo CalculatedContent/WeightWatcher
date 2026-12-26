@@ -1075,129 +1075,63 @@ def fit_xxx_powerlaw(evals, xmin=None):
     
 # check alpha is decreasing
 # DO WE NEED XMAX='force'?
-def fit_clipped_powerlaw(evals, xmin=None, xmax=None, verbose=False, max_fingers=DEFAULT_MAX_FINGERS, min_alpha=2.0, 
-                         finger_thresh=DEFAULT_FINGER_THRESH, logger=None, plot=False, pl_package=WW_POWERLAW_PACKAGE):
-    """Fits a powerlaw only, not a truncated power law
-       clips off the max evals until a powerlaw is found, or stops half-way into the ESD
-       
-       Used to remove power-law tail fingers, which may result from finite size effects
-       
-       Assumes eval are in sort order
-       
-       Parameters:
-       
-         max_fingers:  max number of eigenvalues to clip
-       
-         min_alpha:  stops if alpha drops below min_alpha
-         
-         finger_thresh=1.0   alpha has to drop this much to stop
-        
-        NOTE: currently this only works for the fit='power law'
-       
-        """
-        
+def fit_clipped_powerlaw(evals, xmin=None, xmax=None, verbose=False,
+                         max_fingers=DEFAULT_MAX_FINGERS, min_alpha=2.0,
+                         finger_thresh=DEFAULT_FINGER_THRESH, logger=None, plot=False,
+                         pl_package=WW_POWERLAW_PACKAGE, *, matrix_shape=None,
+                         pl_backend="cpu", silverstein_options=None):
+    """Return the first qualifying fit, finger count and unmodified baseline.
+
+    Both joint solvers take the original spectrum and a count of omitted modes.
+    The historical WWFit and powerlaw paths slice the sorted spectrum and use
+    the original, one-based finger convention for backward compatibility.
+    """
     if logger is None:
-        import logging
         logger = logging.getLogger("RMT_Util")
-        logger.setLevel(logging.INFO)
-                
-    logger.info(f"fit_clipped_powerlaw: max_fingers={MAX_FINGERS} xmax={xmax}")
-    fit = None
-    #with warnings.catch_warnings():
-        #warnings.simplefilter(action='ignore', category=RuntimeWarning) 
-            
-    #assert(evals[-1]> evals[0]) 
-    # xmaxxmax = None #np.max(evals)
+    joint = pl_package in JOINT_POWERLAW_PACKAGES
+    if max_fingers is None:
+        max_fingers = DEFAULT_MAX_FINGERS
+    if joint:
+        validate_joint_options(pl_package, xmin=xmin, xmax=xmax, fix_fingers=CLIP_XMAX,
+                               max_fingers=max_fingers, finger_thresh=finger_thresh,
+                               backend=pl_backend, fix_alpha=(silverstein_options or {}).get("fix_alpha"))
 
-    if xmin is not None and xmin != -1:
-        #prev_fit =  powerlaw.Fit(evals, xmin=xmin, xmax=xmax, verbose=verbose)
-        prev_fit =  pl_fit(data=evals, xmin=xmin, xmax=xmax, verbose=verbose, distribution=POWER_LAW, pl_package=pl_package)
-    else:
-        #prev_fit = powerlaw.Fit(evals, xmax=xmax)
-        prev_fit =  pl_fit(data=evals, xmax=xmax, verbose=verbose, distribution=POWER_LAW, pl_package=pl_package)
-
-    
-    # NOT USED ANYMORE
-    #R = 1.0
-    #p = 0.01
-    #R, p = prev_fit.distribution_compare('truncated_power_law', 'power_law', normalized_ratio=True)
-    #logger.info(f"fit alpha {prev_fit.alpha:0.2f} sigma {prev_fit.sigma:0.2f} TPL or PL? {R:0.4f}")     
-
-    prev_alpha = prev_fit.alpha
-    prev_sigma = prev_fit.sigma
-    #prev_R = R
-    first_fit = prev_fit
-    best_fit = first_fit
-
-    num_fingers = 0
-    
-    for idx in range(2,max_fingers):
-        if xmax is not None and xmax is not False:
-            xmax = np.max(evals[-idx])
-        
-         
-        if xmin is not None and xmin != -1:
-            #fit = powerlaw.Fit(evals, xmin=xmin, xmax=xmax, verbose=verbose)
-            fit = pl_fit(data=evals[:-idx], xmin=xmin, xmax=xmax, verbose=verbose, distribution=POWER_LAW, pl_package=pl_package)
-        else:
-            #fit = powerlaw.Fit(evals, xmax=xmax, verbose=verbose)
-            fit = pl_fit(data=evals[:-idx], xmax=xmax, verbose=verbose, distribution=POWER_LAW, pl_package=pl_package)
-  
-        
-        # this is only meaningful if the orginal fit is a TPL and the new fit is a PL
-        # stop when distribution becomes power law
-        #R, p = fit.distribution_compare('truncated_power_law', 'power_law', normalized_ratio=True)
-        logger.info(f"fix_fingers: idx={idx} fit alpha {fit.alpha:0.4f}  sigma {fit.sigma:0.4f} xmax={xmax}")     
-        #if R > 0.0:
-        #    break
-   
-        if ((fit.alpha + finger_thresh) < first_fit.alpha) : #and fit.sigma < prev_sigma:
-            logger.info(f"fix_fingers: best fit found stopping at {idx} {fit.alpha:.2f} << {prev_alpha:0.2f} ")  
-            best_fit = fit
-            num_fingers = idx - 1
-
-            break
-        
-        if min_alpha is not None and fit.alpha <= min_alpha: 
-            logger.info(f"stopping at min alpha = {fit.alpha:0.2f}")  
-            break
-        
-        
-        prev_fit = fit
-        prev_alpha = fit.alpha
-        prev_sigma = fit.sigma
-        #prev_R = R
-
-            
-    if idx == max_fingers:
-        logger.info("Unable to find smaller alpha, stopping")
-        fit = first_fit
-    else:
-    #  provide the next 3 alpha, and issue a warning if they are out of whack
-        logger.info(f"fix_fingers: checking final alpha, starting with idx={idx}, xmax={xmax}")
-        for idy in range(idx+1, idx+4):
-            data = evals[:-idy]
+    def fit_at(count):
+        data, upper = evals, xmax
+        if joint:
+            upper = -count if count else None
+        elif count:
+            data = evals[:-count]
             if xmax is not None and xmax is not False:
-                xmax = np.max(data)
-                logger.debug(f"fix_fingers: checking final alpha: idy={idx}, xmax={xmax}")
+                upper = evals[-count]
+        return pl_fit(data=data, xmin=xmin, xmax=upper, verbose=verbose,
+                      distribution=POWER_LAW, pl_package=pl_package, matrix_shape=matrix_shape,
+                      pl_backend=pl_backend, silverstein_options=silverstein_options)
 
-            # TODO: fix , allows xmax settings
-            # if xmax==-1 ?
-            if xmin is not None and xmin != -1:
-                check_fit = pl_fit(data=data, xmin=xmin, xmax=xmax, verbose=verbose, distribution=POWER_LAW, pl_package=pl_package)
-            else:
-                check_fit = pl_fit(data=data, xmax=xmax, verbose=verbose, distribution=POWER_LAW, pl_package=pl_package)
-            logger.info(f"checking fit {idy}  alpha {fit.alpha:0.2f} sigma {fit.sigma:0.2f}  xmax {xmax}")     
+    raw = fit_at(0)
+    if joint and not raw.valid:
+        return raw, 0, raw
+    # Legacy MLE starts with two removed and reports count - 1. Keep its
+    # published results intact. Joint fits use the actual omission count.
+    counts = (range(1, min(max_fingers, len(evals) // 2) + 1) if joint
+              else range(2, max_fingers))
+    for count in counts:
+        try:
+            candidate = fit_at(count)
+        except (ValueError, FloatingPointError, OverflowError) as exc:
+            if not joint:
+                raise
+            logger.warning("Skipping %s clipping trial with %d omitted: %s", pl_package, count, exc)
+            continue
+        if joint and not candidate.valid:
+            continue
+        if candidate.alpha + finger_thresh < raw.alpha:
+            return candidate, count if joint else count - 1, raw
+        if min_alpha is not None and candidate.alpha <= min_alpha:
+            break
+    return raw, 0, raw
 
-                
-            if np.abs(check_fit.alpha - fit.alpha) > finger_thresh :
-                logger.debug(f"clipped fit may be spurious, new alpha found: {check_fit.alpha:0.2f}")
-                break
 
-    
-    return best_fit, num_fingers, first_fit
-             
-        
 # https://medium.com/@sourcedexter/how-to-find-the-similarity-between-two-probability-distributions-using-python-a7546e90a08d
 def jensen_shannon_distance(p, q):
     """

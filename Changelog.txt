@@ -6,6 +6,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.5] - Unreleased
+
+### Added
+
+- `fix_fingers=True` selects `"clip_xmax"` for WWFit, powerlaw, Slope-MP and Silverstein. Finger correction remains off by default.
+- Slope-MP and Silverstein use the power-law dispatcher for the baseline and clipped fits. Their selected fit supplies the diagnostics, plot, vector cutoff and ERG rank. The original spectrum stays intact.
+- Invalid joint fit options identify the estimator and conflicting setting before layer analysis. Manual integer `xmax` is still available separately.
+
 ## [0.9.4] - 2026-12-21
 
 ### Added

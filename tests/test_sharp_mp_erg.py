@@ -112,7 +112,7 @@ def test_layer_dispatch_uses_fit_onset_and_posterior_count():
 
 
 @pytest.mark.parametrize("options", [
-    dict(sample=True), dict(xmin_max=1.), dict(fix_fingers="clip_xmax"),
+    dict(sample=True), dict(xmin_max=1.), dict(fix_fingers="xmin_peak"), dict(fix_fingers="clip_xmax", xmax=-1),
     dict(fit_type="truncated_power_law"), dict(xmax=0), dict(xmax=True), dict(xmax=1.5),
 ])
 def test_unsupported_fit_arguments_do_not_start_an_optimizer(options):

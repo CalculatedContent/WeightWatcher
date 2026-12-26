@@ -165,8 +165,17 @@ class Test_ValidParams(Test_Base):
                 params = {**DEFAULT_PARAMS, XMAX: xmax}
                 self.assertTrue(ww.WeightWatcher.valid_params(params))
 
-        # Inverse spectra and automatic clipping remain available via WWFit.
-        for option in ({INVERSE: True, VECTORS: False}, {FIX_FINGERS: CLIP_XMAX}):
+        for package in (SHARP_MP_POWERLAW_PACKAGE, SILVERSTEIN_POWERLAW_PACKAGE,
+                        WW_POWERLAW, POWERLAW_PACKAGE):
+            for mode in (True, CLIP_XMAX):
+                with self.subTest(pl_package=package, fix_fingers=mode):
+                    params = {**DEFAULT_PARAMS, PL_PACKAGE: package, FIX_FINGERS: mode}
+                    self.assertTrue(ww.WeightWatcher.valid_params(params))
+                    self.assertEqual(ww.WeightWatcher().normalize_params(params)[FIX_FINGERS],
+                                     CLIP_XMAX)
+
+        # Inverse spectra remain available via WWFit.
+        for option in ({INVERSE: True, VECTORS: False}, {FIX_FINGERS: CLIP_XMAX, INVERSE: True, VECTORS: False}):
             with self.subTest(option=option):
                 params = {**DEFAULT_PARAMS, **option}
                 self.assertFalse(ww.WeightWatcher.valid_params(params))

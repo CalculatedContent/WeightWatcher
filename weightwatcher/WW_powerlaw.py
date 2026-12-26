@@ -1,4 +1,5 @@
 import io
+import numbers
 
 # for powerlaw warnings
 import warnings
@@ -242,10 +243,99 @@ class WWFit(object):
 
 Fit = WWFit
 
-# when calling powerlaw methods,
-# trap warnings, stdout and stderr
-def pl_fit(data=None, xmin=None, xmax=None, verbose=False, distribution=POWER_LAW, pl_package=WW_POWERLAW_PACKAGE):
-    
+
+def normalize_fix_fingers(value):
+    """True is the short spelling of clip_xmax. Do not coerce integers or strings."""
+    if isinstance(value, (bool, np.bool_)):
+        return CLIP_XMAX if value else False
+    return value
+
+
+def validate_joint_options(package, *, fit=POWER_LAW, fix_fingers=False,
+                           max_fingers=DEFAULT_MAX_FINGERS, finger_thresh=DEFAULT_FINGER_THRESH,
+                           xmin=None, xmin_max=None, xmax=None, inverse=False, intra=False,
+                           sample=False, sample_size=None, thresh=EVALS_THRESH, backend="cpu",
+                           fix_alpha=False):
+    """Validate before model access. The same contract applies to direct spectra."""
+    from .WW_fit_backends import BACKENDS
+
+    def invalid(name, value, reason):
+        message = f"Invalid option {name}={value!r} for pl_package={package!r}. {reason}"
+        logger.error(message)
+        raise ValueError(message)
+
+    mode = normalize_fix_fingers(fix_fingers)
+    if mode is not None and mode is not False and (not isinstance(mode, str) or mode != CLIP_XMAX):
+        invalid("fix_fingers", mode, "Use False, True or 'clip_xmax'.")
+    if fit not in (PL, POWER_LAW):
+        invalid("fit", fit, "Use 'PL' or select pl_package='powerlaw' for truncated fits.")
+    if backend not in BACKENDS:
+        invalid("pl_backend", backend, "Choose one of " + ", ".join(BACKENDS) + ".")
+    if xmin is not None and xmin != -1:
+        invalid("xmin", xmin, "The fit estimates the onset automatically.")
+    if xmin_max is not None:
+        invalid("xmin_max", xmin_max, "Only the powerlaw xmin_peak fit uses xmin_max.")
+    if inverse or intra:
+        invalid("inverse" if inverse else "intra", True, "Use pl_package='ww' for transformed spectra.")
+    if sample or sample_size is not None:
+        invalid("sample" if sample else "sample_size", sample if sample else sample_size,
+                "Supply the complete matrix spectrum.")
+    if thresh != EVALS_THRESH:
+        invalid("thresh", thresh, "Joint fits use their own relative resolution cutoff.")
+    if xmax is not None and xmax is not False:
+        if mode == CLIP_XMAX:
+            invalid("xmax", xmax, "Choose manual xmax or automatic fix_fingers, not both.")
+        if isinstance(xmax, bool) or not isinstance(xmax, numbers.Integral) or xmax == 0:
+            invalid("xmax", xmax, "Use None or a nonzero integer count of leading modes.")
+    if mode == CLIP_XMAX:
+        if max_fingers is not None and (isinstance(max_fingers, bool)
+                or not isinstance(max_fingers, numbers.Integral) or max_fingers < 1):
+            invalid("max_fingers", max_fingers, "Use a positive integer or None.")
+        if (isinstance(finger_thresh, bool) or not isinstance(finger_thresh, numbers.Real)
+                or not np.isfinite(finger_thresh) or finger_thresh < 0):
+            invalid("finger_thresh", finger_thresh, "Use a finite nonnegative number.")
+        if package == SILVERSTEIN_POWERLAW_PACKAGE and fix_alpha:
+            invalid("silverstein_fix_alpha", True, "Finger detection requires a free exponent.")
+
+
+class JointFit:
+    """Expose a joint solver result through the same attributes as WWFit."""
+
+    def __init__(self, row, package):
+        self.row = row
+        self.alpha = row["alpha"]
+        self.xmax = row["xmax"]
+        self.sigma = np.nan  # There is no MLE standard error for these estimators.
+        if package == SHARP_MP_POWERLAW_PACKAGE:
+            self.xmin = row["tail_onset"]
+            self.D = row["tail_ks"]
+        else:
+            self.xmin = row["empirical_cutoff"]
+            self.D = row["cdf_ks"]
+        self.valid = bool(row["converged"] and np.isfinite(self.D) and np.isfinite(self.alpha))
+
+
+def pl_fit(data=None, xmin=None, xmax=None, verbose=False, distribution=POWER_LAW,
+           pl_package=WW_POWERLAW_PACKAGE, *, matrix_shape=None, pl_backend="cpu",
+           silverstein_options=None):
+    """Select the estimator for a single fit, including each clipping trial."""
+    if pl_package in JOINT_POWERLAW_PACKAGES:
+        options = silverstein_options or {}
+        validate_joint_options(pl_package, xmin=xmin, xmax=xmax, fit=distribution, backend=pl_backend)
+        if matrix_shape is None:
+            raise ValueError("matrix_shape is required for joint fits")
+        omit = abs(int(xmax or 0))
+        if omit > len(data) // 2:
+            raise ValueError("Cannot omit more than half the spectrum")
+        if pl_package == SHARP_MP_POWERLAW_PACKAGE:
+            from .WW_sharp_mp import fit_sharp_mp
+            row = fit_sharp_mp(data, matrix_shape, omit_top=omit, backend=pl_backend)
+        else:
+            from .WW_silverstein import fit_silverstein
+            row = fit_silverstein(data, matrix_shape, omit_top=omit, backend=pl_backend, **options)
+        return JointFit(row, pl_package)
+
+    # Trap output from the external powerlaw package.
     if xmax==FORCE:
         xmax=np.max(data)
     

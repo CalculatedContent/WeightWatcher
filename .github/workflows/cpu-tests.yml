@@ -7,6 +7,8 @@ on:
       - 'weightwatcher/WW_sharp_mp.py'
       - 'weightwatcher/WW_fit_backends.py'
       - 'weightwatcher/weightwatcher.py'
+      - 'weightwatcher/constants.py'
+      - 'tests/test.py'
       - 'tests/test_silverstein*.py'
       - 'tests/test_sharp_mp*.py'
       - 'tests/test_joint_*.py'
@@ -42,6 +44,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Run the two slow truncated fits independently of each other
+          # and the remaining VGG11 cases.
+          - suite: vgg11-tpl
+            select: Test_VGG11_Alpha_w_PowerLawFit and test_truncated_power_law_fit
+          - suite: vgg11-etpl
+            select: Test_VGG11_Alpha_w_PowerLawFit and test_extended_truncated_power_law_fit
           - suite: unit
           # pytest does not discover tests/test.py by default. Use separate
           # runners because the legacy fixtures share temporary directories.
@@ -52,7 +60,10 @@ jobs:
           - suite: vgg11-state
             select: Test_VGG11_PyStateDict
           - suite: vgg11-other
-            select: Test_VGG11 and not (Test_VGG11_Base or Test_VGG11_WWFlatFile or Test_VGG11_PyStateDict)
+            select: >-
+              Test_VGG11 and not (Test_VGG11_Base or Test_VGG11_WWFlatFile or Test_VGG11_PyStateDict)
+              and not (Test_VGG11_Alpha_w_PowerLawFit and
+              (test_truncated_power_law_fit or test_extended_truncated_power_law_fit))
           - suite: keras
             select: Test_Keras or Test_ReadKeras
           - suite: transformers

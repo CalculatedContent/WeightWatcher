@@ -1,4 +1,4 @@
-"""Experimental Sharp MP / power-law survival-slope fit.
+"""Slope-MP joint bulk and power-law survival-slope fit.
 
 The numerical objective, initializations, MP quadrature, bounds and optimizer
 are ported from rg_optimizers experiments/power_law_fit/grid.py, commit

@@ -20,7 +20,7 @@ from .compute_trace import ComputeTrace
 
 __name__ = "weightwatcher"
 
-__version__ = "0.9.3"
+__version__ = "0.9.5"
 
 __license__ = "Apache License, Version 2.0"
 __description__ = "Diagnostic Tool for Deep Neural Networks"

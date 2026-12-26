@@ -158,6 +158,30 @@ class Test_ValidParams(Test_Base):
         
         
         
+    def test_default_and_explicit_fit_options(self):
+        self.assertEqual(DEFAULT_PARAMS[PL_PACKAGE], WW_POWERLAW)
+        for xmax in (None, -1, 1):
+            with self.subTest(xmax=xmax):
+                params = {**DEFAULT_PARAMS, XMAX: xmax}
+                self.assertTrue(ww.WeightWatcher.valid_params(params))
+
+        for package in (SHARP_MP_POWERLAW_PACKAGE, SILVERSTEIN_POWERLAW_PACKAGE,
+                        WW_POWERLAW, POWERLAW_PACKAGE):
+            for mode in (True, CLIP_XMAX):
+                with self.subTest(pl_package=package, fix_fingers=mode):
+                    params = {**DEFAULT_PARAMS, PL_PACKAGE: package, FIX_FINGERS: mode}
+                    self.assertTrue(ww.WeightWatcher.valid_params(params))
+                    self.assertEqual(ww.WeightWatcher().normalize_params(params)[FIX_FINGERS],
+                                     CLIP_XMAX)
+
+        # Inverse spectra remain available via WWFit.
+        for option in ({INVERSE: True, VECTORS: False}, {FIX_FINGERS: CLIP_XMAX, INVERSE: True, VECTORS: False}):
+            with self.subTest(option=option):
+                params = {**DEFAULT_PARAMS, **option}
+                self.assertTrue(ww.WeightWatcher.valid_params(params))
+                params[PL_PACKAGE] = SHARP_MP_POWERLAW_PACKAGE
+                self.assertFalse(ww.WeightWatcher.valid_params(params))
+
     def test_invalid_PL_package_settings(self):
         params = DEFAULT_PARAMS.copy()
         params[PL_PACKAGE]=WW_POWERLAW
@@ -234,7 +258,7 @@ class Test_ValidParams(Test_Base):
     def test_inverse(self):
         """Test we can inverse option types"""
         
-        params = DEFAULT_PARAMS.copy()
+        params = {**DEFAULT_PARAMS, PL_PACKAGE: WW_POWERLAW}
         params[VECTORS]=False
         
         params[INVERSE]=False
@@ -246,21 +270,21 @@ class Test_ValidParams(Test_Base):
         self.assertTrue(valid)
         
         
-        params = DEFAULT_PARAMS.copy()
+        params = {**DEFAULT_PARAMS, PL_PACKAGE: WW_POWERLAW}
         params[INVERSE]=True
         params[VECTORS]=False
         valid = ww.WeightWatcher.valid_params(params)
         self.assertTrue(valid)
         
 
-        params = DEFAULT_PARAMS.copy()
+        params = {**DEFAULT_PARAMS, PL_PACKAGE: WW_POWERLAW}
         params[INVERSE]=True
         params[VECTORS]=True
         valid = ww.WeightWatcher.valid_params(params)
         self.assertFalse(valid)
         
         
-        params = DEFAULT_PARAMS.copy()
+        params = {**DEFAULT_PARAMS, PL_PACKAGE: WW_POWERLAW}
         params[INVERSE]=False
         params[VECTORS]=True
         valid = ww.WeightWatcher.valid_params(params)
@@ -1987,10 +2011,10 @@ class Test_VGG11_noModel(Test_Base):
         """Test that new results are returns a valid pandas dataframe
         """
         
-        details = self.watcher.analyze(model=self.model, layers=[self.fc2_layer])
+        details = self.watcher.analyze(model=self.model, layers=[self.fc2_layer], pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss,weight_excess_kurtosis,weight_mean,weight_variance".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -2021,7 +2045,7 @@ class Test_VGG11_noModel(Test_Base):
         self.assertEqual(11, len(description))
         
         
-        details = self.watcher.analyze(model=self.model, layers=[self.fc2_layer])
+        details = self.watcher.analyze(model=self.model, layers=[self.fc2_layer], pl_package=WW_POWERLAW)
         returned_summary = self.watcher.get_summary(details)
         
         print(returned_summary)
@@ -2086,11 +2110,11 @@ class Test_VGG11_noModel(Test_Base):
                      'rand_bulk_min', 'rand_distance', 'rand_mp_softrank', 
                      'rand_num_spikes', 'rand_sigma_mp', 'num_traps']
        
-        details = self.watcher.analyze(model=self.model, layers = self.fc2_layer, randomize=False)  
+        details = self.watcher.analyze(model=self.model, layers = self.fc2_layer, randomize=False, pl_package=WW_POWERLAW)
         for column in rand_columns:
             self.assertNotIn(column, details.columns)
             
-        details = self.watcher.analyze(layers = [self.fc2_layer], randomize=True)   
+        details = self.watcher.analyze(layers = [self.fc2_layer], randomize=True, pl_package=WW_POWERLAW)
         for column in rand_columns: 
             self.assertIn(column, details.columns)
             
@@ -2099,7 +2123,8 @@ class Test_VGG11_noModel(Test_Base):
         """Test PL fits on intra
         """
 
-        details= self.watcher.analyze(model=self.model, layers=self.fc_layers, intra=True, randomize=False, vectors=False)
+        details= self.watcher.analyze(model=self.model, layers=self.fc_layers, intra=True, randomize=False, vectors=False,
+                                      pl_package=WW_POWERLAW)
         actual_alpha = details.alpha[0]
 
         expected_alpha =  2.654 # not very accurate because of the sparisify transform
@@ -2265,7 +2290,7 @@ class Test_FineTunedBertWithLoRA(Test_Base):
         
     def test_layer_alpha(self):
 
-        details = self.watcher.analyze(layers=[13])
+        details = self.watcher.analyze(layers=[13], pl_package=WW_POWERLAW)
         print(details)
         actual_alpha = details.alpha.to_numpy()[0]
         expected_alpha = 2.7
@@ -2317,7 +2342,7 @@ class Test_BaseModel(Test_Base):
         self.watcher = ww.WeightWatcher(log_level=logging.WARNING)
         self.assertIsNone(self.watcher.base_model)
         
-        details = self.watcher.analyze(layers=[8], model=self.model, base_model=self.base_model)
+        details = self.watcher.analyze(layers=[8], model=self.model, base_model=self.base_model, pl_package=WW_POWERLAW)
         self.assertIsNotNone(self.watcher.base_model)
         self.assertEqual(self.watcher.base_model, self.base_model)
 
@@ -2331,7 +2356,7 @@ class Test_BaseModel(Test_Base):
     def test_base_model_not_in_analyze(self):   
         
         self.watcher = ww.WeightWatcher(model=self.model, base_model=self.base_model, log_level=logging.WARNING)
-        details = self.watcher.analyze(layers=[8])
+        details = self.watcher.analyze(layers=[8], pl_package=WW_POWERLAW)
 
         self.assertIsNotNone(details)
         self.assertEquals(len(details), 1)
@@ -2374,7 +2399,7 @@ class Test_Albert(Test_Base):
         
     def test_layer_alpha(self):
 
-        details = self.watcher.analyze(layers=[17])
+        details = self.watcher.analyze(layers=[17], pl_package=WW_POWERLAW)
         actual_alpha = details.alpha.to_numpy()[0]
         expected_alpha = 6.883741560463132
         self.assertAlmostEqual(actual_alpha,expected_alpha, delta=0.005)
@@ -2382,7 +2407,7 @@ class Test_Albert(Test_Base):
         
     def test_xmax_set(self):
         """test that xmax=-1 ignores the top eigenvalues"""
-        details = self.watcher.analyze(layers=[17], xmax=-1)
+        details = self.watcher.analyze(layers=[17], xmax=-1, pl_package=WW_POWERLAW)
         actual_alpha = details.alpha.to_numpy()[0]
         expected_alpha = 3.0
         self.assertAlmostEqual(actual_alpha,expected_alpha, delta=0.1 )
@@ -2401,7 +2426,7 @@ class Test_Albert(Test_Base):
         
         try:
 
-            details = self.watcher.analyze(layers=[17], fix_fingers='clip_xmax')
+            details = self.watcher.analyze(layers=[17], fix_fingers='clip_xmax', pl_package=WW_POWERLAW)
             actual_alpha = details.alpha.to_numpy()[0]
             actual_raw_alpha =  details.raw_alpha.to_numpy()[0]
             actual_num_fingers =  details.num_fingers.to_numpy()[0]
@@ -2426,7 +2451,7 @@ class Test_Albert(Test_Base):
             
     def test_fix_fingers_w_thresh(self):
         """Just set the threshold crazy high so no finger is found"""
-        details = self.watcher.analyze(layers=[17], fix_fingers='clip_xmax', finger_thresh=10.0)
+        details = self.watcher.analyze(layers=[17], fix_fingers='clip_xmax', finger_thresh=10.0, pl_package=WW_POWERLAW)
         actual_alpha = details.alpha.to_numpy()[0]
         actual_raw_alpha =  details.raw_alpha.to_numpy()[0]
         actual_num_fingers =  details.num_fingers.to_numpy()[0]
@@ -2696,7 +2721,7 @@ class Test_PeftLayerIterator(Test_Base):
         
         For peft=True, we run this
         
-            details = self.watcher.analyze(peft='peft_only', layers=[15, 19,21])
+            details = self.watcher.analyze(peft='peft_only', layers=[15, 19,21], pl_package=WW_POWERLAW)
         
         and we expect the longnames in this order
         
@@ -2711,9 +2736,9 @@ class Test_PeftLayerIterator(Test_Base):
         #print(details[['layer_id', 'M', 'N', 'longname']].to_string(index=False))
 
         
-        details = self.watcher.analyze(peft='peft_only', layers=[15,20,22])
+        details = self.watcher.analyze(peft='peft_only', layers=[15,20,22], pl_package=WW_POWERLAW)
 
-        peft_details = self.watcher.analyze(peft=PEFT_WITH_BASE, layers=[15,20,22])
+        peft_details = self.watcher.analyze(peft=PEFT_WITH_BASE, layers=[15,20,22], pl_package=WW_POWERLAW)
         self.assertEquals(len(peft_details), 3) 
     
         expected_longname_0 = "base_model.model.bert.encoder.layer.0.attention.self.query"
@@ -3139,10 +3164,10 @@ class Test_VGG11_Base(Test_Base):
         """
         
 
-        details = self.watcher.analyze()
+        details = self.watcher.analyze(pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss,weight_excess_kurtosis,weight_mean,weight_variance".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -3153,10 +3178,10 @@ class Test_VGG11_Base(Test_Base):
         """
         
 
-        details = self.watcher.analyze(model=self.model)
+        details = self.watcher.analyze(model=self.model, pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
-        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss".split(',')
+        columns = "layer_id,name,D,M,N,alpha,alpha_weighted,energy_effective_rank,energy_rank99,has_esd,lambda_max,layer_type,log_alpha_norm,log_norm,log_spectral_norm,norm,num_evals,original_rank,rank_collapse,rank_deficient,rank_loss,rf,sigma,spectral_norm,stable_rank,sv_max,sv_min,xmax,xmin,num_pl_spikes,weak_rank_loss,weight_excess_kurtosis,weight_mean,weight_variance".split(',')
         print(details.columns)
         for key in columns:
             self.assertTrue(key in details.columns, "{} in details. Columns are {}".format(key, details.columns))
@@ -3166,7 +3191,7 @@ class Test_VGG11_Base(Test_Base):
         """Test that new results are returns a valid pandas dataframe
         """
         
-        details = self.watcher.analyze(mp_fit=True)
+        details = self.watcher.analyze(mp_fit=True, pl_package=WW_POWERLAW)
         self.assertEqual(isinstance(details, pd.DataFrame), True, "details is a pandas DataFrame")
 
         columns = ["num_spikes", "sigma_mp", "mp_softrank"]
@@ -3406,7 +3431,8 @@ class Test_VGG11_Base(Test_Base):
         
         ths may not work with the new FAST SVD...
         """
-        details = self.watcher.analyze(layers=[self.second_layer], pool=False, randomize=False, plot=False, mp_fit=False, svd_method=ACCURATE_SVD)
+        details = self.watcher.analyze(layers=[self.second_layer], pool=False, randomize=False, plot=False, mp_fit=False, svd_method=ACCURATE_SVD,
+                                       pl_package=WW_POWERLAW)
 
         # SLOW method
         a = details.spectral_norm.to_numpy()
@@ -3418,7 +3444,7 @@ class Test_VGG11_Base(Test_Base):
     def test_get_details(self):
         """Test that alphas are computed and values are within thresholds
         """
-        actual_details = self.watcher.analyze(layers=[self.second_layer])
+        actual_details = self.watcher.analyze(layers=[self.second_layer], pl_package=WW_POWERLAW)
         expected_details = self.watcher.get_details()
         
         self.assertEqual(len(actual_details), len(expected_details), "actual and expected details differ")
@@ -3426,7 +3452,7 @@ class Test_VGG11_Base(Test_Base):
     def test_get_summary(self):
         """Test that alphas are computed and values are within thresholds
         """
-        details = self.watcher.analyze(layers=[self.second_layer])
+        details = self.watcher.analyze(layers=[self.second_layer], pl_package=WW_POWERLAW)
         returned_summary = self.watcher.get_summary(details)
         
         print(returned_summary)
@@ -3442,7 +3468,7 @@ class Test_VGG11_Base(Test_Base):
         self.assertEqual(11, len(description))
         
         
-        details = self.watcher.analyze(model=self.model, layers=[self.second_layer])
+        details = self.watcher.analyze(model=self.model, layers=[self.second_layer], pl_package=WW_POWERLAW)
         returned_summary = self.watcher.get_summary(details)
         
         print(returned_summary)
@@ -3460,7 +3486,7 @@ class Test_VGG11_Base(Test_Base):
         self.assertEqual(13, len(description))
         
         fc3_layer = description.layer_id.to_numpy()[-1]
-        details = self.watcher.analyze(model=new_model, layers=fc3_layer)
+        details = self.watcher.analyze(model=new_model, layers=fc3_layer, pl_package=WW_POWERLAW)
         returned_summary = self.watcher.get_summary(details)
         
         print(returned_summary)
@@ -3493,11 +3519,11 @@ class Test_VGG11_Base(Test_Base):
                      'rand_bulk_min', 'rand_distance', 'rand_mp_softrank', 
                      'rand_num_spikes', 'rand_sigma_mp', 'num_traps']
        
-        details = self.watcher.analyze(layers = [self.fc2_layer], randomize=False)  
+        details = self.watcher.analyze(layers = [self.fc2_layer], randomize=False, pl_package=WW_POWERLAW)
         for column in rand_columns:
             self.assertNotIn(column, details.columns)
             
-        details = self.watcher.analyze(layers = [self.fc2_layer], randomize=True)   
+        details = self.watcher.analyze(layers = [self.fc2_layer], randomize=True, pl_package=WW_POWERLAW)
         for column in rand_columns: 
             self.assertIn(column, details.columns)
 
@@ -3508,7 +3534,7 @@ class Test_VGG11_Base(Test_Base):
         Test rand distance Not very accuracte since it is random
         """
         
-        details= self.watcher.analyze(layers=[self.fc2_layer], randomize=True)
+        details= self.watcher.analyze(layers=[self.fc2_layer], randomize=True, pl_package=WW_POWERLAW)
         actual = details.rand_distance[0]
         expected = 0.29
         self.assertAlmostEqual(actual,expected, places=2)
@@ -3518,7 +3544,7 @@ class Test_VGG11_Base(Test_Base):
            Not very accuracte since it relies on randomizing W
         """
         #
-        details= self.watcher.analyze(layers=[self.fc3_layer], randomize=True, mp_fit=True)
+        details= self.watcher.analyze(layers=[self.fc3_layer], randomize=True, mp_fit=True, pl_package=WW_POWERLAW)
         print(details[['ww_softrank','mp_softrank', 'lambda_max', 'rand_bulk_max', 'max_rand_eval']])
         actual = details.ww_softrank[0]
         expected = details.mp_softrank[0]
@@ -3535,7 +3561,7 @@ class Test_VGG11_Base(Test_Base):
            Not very accuracte since it relies on randomizing W
         """
         
-        details= self.watcher.analyze(layers=[self.fc2_layer], randomize=True)
+        details= self.watcher.analyze(layers=[self.fc2_layer], randomize=True, pl_package=WW_POWERLAW)
         print(details)
         actual = details.ww_maxdist[0]/100.0
         expected = 39.9/100.0
@@ -3579,7 +3605,7 @@ class Test_VGG11_Base(Test_Base):
         There is something wrong with these fits, the sigma is way too low
         """
         
-        details = self.watcher.analyze(layers = [self.fc1_layer], pool=False, randomize=False, plot=False, mp_fit=True)
+        details = self.watcher.analyze(layers = [self.fc1_layer], pool=False, randomize=False, plot=False, mp_fit=True, pl_package=WW_POWERLAW)
         num_spikes = details.num_spikes.to_numpy()[0]
         sigma_mp = details.sigma_mp.to_numpy()[0]
         #mp_softrank = details.mp_softrank.to_numpy()[0])
@@ -3598,7 +3624,7 @@ class Test_VGG11_Base(Test_Base):
         
         """
         
-        details = self.watcher.analyze(layers = [self.fc1_layer], pool=False, randomize=True, plot=False, mp_fit=True)
+        details = self.watcher.analyze(layers = [self.fc1_layer], pool=False, randomize=True, plot=False, mp_fit=True, pl_package=WW_POWERLAW)
         rand_num_spikes = details.rand_num_spikes.to_numpy()[0]
         rand_sigma_mp = details.rand_sigma_mp.to_numpy()[0]
         #mp_softrank = details.mp_softrank.to_numpy()[0])
@@ -3784,10 +3810,10 @@ class Test_VGG11_Base(Test_Base):
         
     def test_max_evals_too_small(self):
         
-        details = self.watcher.analyze(max_evals=128)
+        details = self.watcher.analyze(max_evals=128, pl_package=WW_POWERLAW)
         self.assertEqual(1,len(details))
         
-        details = self.watcher.analyze(max_evals=128, max_N=129)
+        details = self.watcher.analyze(max_evals=128, max_N=129, pl_package=WW_POWERLAW)
         self.assertEqual(1,len(details))
         return
     
@@ -3817,7 +3843,7 @@ class Test_VGG11_Base(Test_Base):
         """Test that the mp_fits works correctly for the randomized matrices
         Note: the fits currently not consistent
         """
-        details = self.watcher.analyze(mp_fit=True,  randomize=True,  pool=True)
+        details = self.watcher.analyze(mp_fit=True,  randomize=True,  pool=True, pl_package=WW_POWERLAW)
         self.assertTrue((details.rand_sigma_mp < 1.10).all())
         self.assertTrue((details.rand_sigma_mp > 0.96).all())
         self.assertTrue((details.rand_num_spikes.to_numpy() < 80).all())
@@ -4038,7 +4064,7 @@ class Test_VGG11_Base(Test_Base):
             
     #TODO: this has been deprecated for now
     def _test_fit_entropy_on_layer(self):
-        details = self.watcher.analyze(model=self.model, layers=[self.fc2_layer])
+        details = self.watcher.analyze(model=self.model, layers=[self.fc2_layer], pl_package=WW_POWERLAW)
         expected = details.fit_entropy.to_numpy()[0]
         
         import powerlaw
@@ -4560,7 +4586,7 @@ class Test_VGG11_Alpha_w_WWFit(Test_Base):
         details = self.watcher.describe(layers=[self.first_layer], conv2d_fft=True)
         print(details)
         
-        details = self.watcher.analyze(layers=[self.first_layer], conv2d_fft=True)
+        details = self.watcher.analyze(layers=[self.first_layer], conv2d_fft=True, pl_package=WW_POWERLAW)
         actual = details.alpha.to_numpy()[0]
         expected = 2.144
         self.assertAlmostEqual(actual,expected, delta=0.01)
@@ -4692,12 +4718,12 @@ class Test_Keras(Test_Base):
         print(details)
         self.assertTrue(len(details)==2)
         
-        details = watcher.analyze()
+        details = watcher.analyze(pl_package=WW_POWERLAW)
         print(details)
         self.assertTrue(len(details)==2)
         
         
-        details = watcher.analyze(min_evals=20)
+        details = watcher.analyze(min_evals=20, pl_package=WW_POWERLAW)
         print(details[['layer_id', 'M', 'num_evals']])
         self.assertTrue(len(details)==1)
         
@@ -5032,10 +5058,10 @@ class Test_PyTorchSVD(Test_Base):
 
         from time import time
         start = time()
-        details_fast = watcher.analyze(layers=self.fc_layers, svd_method="fast")
+        details_fast = watcher.analyze(layers=self.fc_layers, svd_method="fast", pl_package=WW_POWERLAW)
         print(f"PyTorch (fast): {time() - start}s")
         start = time()
-        details_accurate = watcher.analyze(layers=self.fc_layers, svd_method="accurate")
+        details_accurate = watcher.analyze(layers=self.fc_layers, svd_method="accurate", pl_package=WW_POWERLAW)
         print(f"SciPy (accurate): {time() - start}s")
 
         for f in ["alpha", "alpha_weighted", "D", "sigma", "sv_max", "sv_min", "xmin"]:
@@ -5188,8 +5214,28 @@ class Test_PowerLaw(Test_Base):
 
         self._check_fit_optimality(fit)
 
+    def test_slope_mp_fit_attributes(self):
+        """Compare explicit Slope-MP with the solver on the same ResNet18 classifier."""
+        from weightwatcher.WW_sharp_mp import fit_sharp_mp
+
+        shape = tuple(self.model.fc.weight.shape)
+        for omit in (0, 1):
+            with self.subTest(omit=omit):
+                reference = fit_sharp_mp(self.evals, shape, omit_top=omit)
+                details = self.watcher.analyze(layers=[67], xmax=-omit or None,
+                                               pl_package=SHARP_MP_POWERLAW_PACKAGE)
+                row = details.iloc[0]
+                self.assertEqual(row.status, "success", row.sharp_mp_error)
+                self.assertEqual(row.sharp_mp_omitted_top, omit)
+                self.assertAlmostEqual(row.alpha, reference["alpha"], places=5)
+                self.assertAlmostEqual(row.xmin, reference["tail_onset"], places=5)
+                self.assertAlmostEqual(row.D, reference["tail_ks"], places=5)
+                self.assertEqual(row.num_pl_spikes, reference["posterior_k"])
+                self.assertTrue(np.isnan(row.sigma))
+                self.assertEqual(self.watcher.get_summary()["alpha"], row.alpha)
+
     def test_fit_clipped_powerlaw(self):
-        fit, num_fingers, raw_fit = RMT_Util.fit_clipped_powerlaw(self.evals)
+        fit, num_fingers, raw_fit = RMT_Util.fit_clipped_powerlaw(self.evals, pl_package=WW_POWERLAW)
 
         self.assertEqual(num_fingers, 0, msg=f"num_fingers was {num_fingers}")
 
@@ -5200,26 +5246,16 @@ class Test_PowerLaw(Test_Base):
         self.assertAlmostEqual(fit.alpha, raw_fit.alpha, "with no fingers, alphas should be the same")
     
     def test_ww_power_law_fit_directly(self):
-        """We should have 1 or more tests that doesn't require ResNet evls incase these get corrupted
-        
-        We juit need to create some fake data that follows a Pareto distriibution"""
+        """Compare the two MLE implementations on deterministic Pareto quantiles."""
+        alpha = 2.5
+        u = (np.arange(100) + 0.5) / 100
+        data = u ** (-1.0 / (alpha - 1.0))
+        reference = WW_powerlaw.pl_fit(data, xmax=data.max(), pl_package=POWERLAW_PACKAGE)
+        fit = WW_powerlaw.pl_fit(data, xmax=data.max(), pl_package=WW_POWERLAW)
+        self.assertIsInstance(fit, WW_powerlaw.WWFit)
+        self.assertAlmostEqual(reference.alpha, alpha, delta=0.1)
+        self.assertAlmostEqual(fit.alpha, reference.alpha, delta=0.1)
 
-        def test_ww_power_law_fit_directly(self):
-            """We should have 1 or more tests that doesn't require ResNet evls incase these get corrupted"""
-
-            np.random.seed(123)
-            data = np.random.pareto(2.5, 100)
-            
-        
-            result = WW_powerlaw.pl_fit(data, xmax=np.max(data), pl_package=POWERLAW_PACKAGE)
-            expected_alpha = result.alpha
-            self.assertAlmostEqual(expected_alpha, 2.5, delta=0.1)
-    
-            result = WW_powerlaw.pl_fit(data, xmax=np.max(data), pl_package=WW_POWERLAW)
-            actual_alpha = result.alpha 
-            self.assertAlmostEqual(expected_alpha, actual_alpha, delta=0.1)
-        
-        
 
 class Test_Plots(Test_Base):
     def setUp(self):
@@ -5233,7 +5269,7 @@ class Test_Plots(Test_Base):
         """ Simply tests that the plot functions will not generate an exception.
             Does not guarantee correctness, yet.
         """
-        self.watcher.analyze(layers=[67], plot=True, randomize=True)
+        self.watcher.analyze(layers=[67], plot=True, randomize=True, pl_package=WW_POWERLAW)
 
 class Test_Pandas(Test_Base):
     def setUp(self):
@@ -5254,28 +5290,49 @@ class Test_Pandas(Test_Base):
 
     def test_column_names_analyze(self):
         expected_columns = ['layer_id', 'name', 'D',  'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'entropy', 'has_esd',
+                            'alpha_weighted', 'energy_effective_rank', 'energy_rank99',
+                            'entropy', 'has_esd',
                             'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
                             'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_pl_spikes', 'rank_loss', 'rf', 'sigma',
+                            'num_pl_spikes', 'original_rank', 'rank_collapse',
+                            'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin']
 
-        details = self.watcher.analyze(layers=[67])
+        details = self.watcher.analyze(layers=[67], pl_package=WW_POWERLAW)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
         self.assertEqual(len(expected_columns), len(details.columns))
         self.assertEqual(expected_columns, list(details.columns))
         
+    def test_column_names_default_and_slope_mp(self):
+        """The default retains WWFit columns. Explicit Slope-MP adds diagnostics."""
+        legacy = self.watcher.analyze(layers=[67], pl_package=WW_POWERLAW)
+        pd.testing.assert_frame_equal(self.watcher.analyze(layers=[67]), legacy)
+        slope = self.watcher.analyze(layers=[67], pl_package=SHARP_MP_POWERLAW_PACKAGE)
+        extra = [
+            "pl_backend_used", "pl_fit_precision", "sharp_mp_alpha_at_bound",
+            "sharp_mp_bulk_ks", "sharp_mp_bulk_mean", "sharp_mp_candidate_alpha",
+            "sharp_mp_cdf_rmse", "sharp_mp_converged", "sharp_mp_count_above_onset",
+            "sharp_mp_error", "sharp_mp_omitted_top", "sharp_mp_overlap",
+            "sharp_mp_posterior_k", "sharp_mp_q", "sharp_mp_score",
+            "sharp_mp_slope_rmse", "sharp_mp_tail_onset", "sharp_mp_tail_weight",
+            "sharp_mp_top_k",
+        ]
+        expected = ["layer_id", "name"] + sorted(list(legacy.columns[2:]) + extra)
+        self.assertEqual(list(slope.columns), expected)
+
     def test_column_names_analyze_fix_fingers(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'entropy', 'has_esd',
+                            'alpha_weighted', 'energy_effective_rank', 'energy_rank99',
+                            'entropy', 'has_esd',
                             'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
                             'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_fingers', 'num_pl_spikes', 'rank_loss',  'raw_alpha','rf', 'sigma',
+                            'num_fingers', 'num_pl_spikes', 'original_rank', 'rank_collapse',
+                            'rank_deficient', 'rank_loss',  'raw_alpha','rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin']
 
-        details = self.watcher.analyze(layers=[67], fix_fingers='clip_xmax')
+        details = self.watcher.analyze(layers=[67], fix_fingers='clip_xmax', pl_package=WW_POWERLAW)
         print(details.columns)
 
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
@@ -5287,63 +5344,82 @@ class Test_Pandas(Test_Base):
         expected_columns = [
             'layer_id', 'name', 'D', 'ERG_gap', 'M', 'N', 'Q', 'alpha',
             'alpha_weighted', 'detX_num', 'detX_val', 'detX_val_unrescaled',
+            'energy_effective_rank', 'energy_rank99',
             'entropy', 'has_esd', 'lambda_max', 'layer_type', 'log_alpha_norm',
             'log_norm', 'log_spectral_norm', 'longname', 'matrix_rank', 'norm',
-            'num_ERG_spikes', 'num_evals', 'num_pl_spikes', 'rank_loss', 'rf',
+            'num_ERG_spikes', 'num_evals', 'num_pl_spikes', 'original_rank', 'rank_collapse',
+            'rank_deficient', 'rank_loss', 'rf',
             'sigma', 'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min',
-            'warning', 'weak_rank_loss', 'xmax', 'xmin',
+            'warning', 'weak_rank_loss',
+            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin',
         ]
 
-        details = self.watcher.analyze(layers=[67], detX=True)
+        details = self.watcher.analyze(layers=[67], detX=True, pl_package=WW_POWERLAW)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
         self.assertEqual(len(expected_columns), len(details.columns))
         self.assertEqual(expected_columns, list(details.columns))
 
     def test_column_names_analyze_ERG_alias(self):
-        expected = self.watcher.analyze(layers=[67], detX=True)
-        actual = self.watcher.analyze(layers=[67], detX=False, ERG=True)
+        expected = self.watcher.analyze(layers=[67], detX=True, pl_package=WW_POWERLAW)
+        actual = self.watcher.analyze(layers=[67], detX=False, ERG=True, pl_package=WW_POWERLAW)
         pd.testing.assert_frame_equal(actual, expected)
+
+    def test_slope_mp_erg_alias(self):
+        expected = self.watcher.analyze(layers=[67], detX=True, pl_package=SHARP_MP_POWERLAW_PACKAGE)
+        actual = self.watcher.analyze(layers=[67], ERG=True, pl_package=SHARP_MP_POWERLAW_PACKAGE)
+        pd.testing.assert_frame_equal(actual, expected)
+        for field in ("sharp_mp_erg_retained", "sharp_mp_erg_log_scale",
+                      "ERG_gap_old", "ERG_gap_new", "num_ERG_spikes_old", "num_ERG_spikes_new"):
+            self.assertIn(field, actual.columns)
 
     def test_column_names_analyze_randomize(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'alpha',
-                            'alpha_weighted',  'entropy', 'has_esd',
+                            'alpha_weighted', 'energy_effective_rank', 'energy_rank99',
+                            'entropy', 'has_esd',
                             'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
                             'log_spectral_norm', 'longname', 'matrix_rank', 'max_rand_eval', 'norm',
-                            'num_evals', 'num_pl_spikes', 'num_traps', 'rand_W_scale',
+                            'num_evals', 'num_pl_spikes', 'num_traps', 'original_rank', 'rand_W_scale',
                             'rand_bulk_max', 'rand_bulk_min', 'rand_distance', 'rand_mp_softrank',
-                            'rand_num_spikes', 'rand_sigma_mp', 'rank_loss', 'rf', 'sigma',
+                            'rand_num_spikes', 'rand_sigma_mp', 'rank_collapse',
+                            'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max', 'sv_min', 'warning', 'weak_rank_loss',
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance',
                             'ww_maxdist', 'ww_softrank', 'xmax', 'xmin']
 
-        details = self.watcher.analyze(layers=[67], randomize=True)
+        details = self.watcher.analyze(layers=[67], randomize=True, pl_package=WW_POWERLAW)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
         self.assertEqual(len(expected_columns), len(details.columns))
         self.assertEqual(expected_columns, list(details.columns))
 
     def test_column_names_analyze_intra(self):
         expected_columns = ['layer_id', 'name', 'D',  'M', 'N', 'Q', 'Xflag', 'alpha',
-                            'alpha_weighted',  'entropy',  'has_esd',
+                            'alpha_weighted', 'energy_effective_rank', 'energy_rank99',
+                            'entropy',  'has_esd',
                             'lambda_max', 'layer_type', 'log_alpha_norm', 'log_norm',
                             'log_spectral_norm', 'longname', 'matrix_rank', 'norm', 'num_evals',
-                            'num_pl_spikes', 'rank_loss', 'rf', 'sigma',
+                            'num_pl_spikes', 'original_rank', 'rank_collapse',
+                            'rank_deficient', 'rank_loss', 'rf', 'sigma',
                             'spectral_norm', 'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
-                            'xmax', 'xmin']
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin']
 
-        details = self.watcher.analyze(layers=[64, 67], intra=True)
+        details = self.watcher.analyze(layers=[64, 67], intra=True, pl_package=WW_POWERLAW)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
         self.assertEqual(len(expected_columns), len(details.columns))
         self.assertEqual(expected_columns, list(details.columns))
 
     def test_column_names_analyze_mp_fit(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'W_scale', 'alpha',
-                            'alpha_weighted',  'bulk_max', 'bulk_min', 'entropy',
-                             'has_esd', 'lambda_max', 'layer_type', 'log_alpha_norm',
+                            'alpha_weighted',  'bulk_max', 'bulk_min',
+                            'energy_effective_rank', 'energy_rank99', 'entropy',
+                            'has_esd', 'lambda_max', 'layer_type', 'log_alpha_norm',
                             'log_norm', 'log_spectral_norm', 'longname', 'matrix_rank',
                             'mp_softrank', 'norm', 'num_evals', 'num_pl_spikes',
-                            'num_spikes', 'rank_loss', 'rf', 'sigma', 'sigma_mp', 'spectral_norm',
-                            'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss', 'xmax', 'xmin']
+                            'num_spikes', 'original_rank', 'rank_collapse',
+                            'rank_deficient', 'rank_loss', 'rf', 'sigma', 'sigma_mp', 'spectral_norm',
+                            'stable_rank', 'status', 'sv_max','sv_min', 'warning', 'weak_rank_loss',
+                            'weight_excess_kurtosis', 'weight_mean', 'weight_variance', 'xmax', 'xmin']
 
-        details = self.watcher.analyze(layers=[67], mp_fit=True)
+        details = self.watcher.analyze(layers=[67], mp_fit=True, pl_package=WW_POWERLAW)
         self.assertTrue(isinstance(details, pd.DataFrame), "details is a pandas DataFrame")
         self.assertEqual(len(expected_columns), len(details.columns))
         self.assertEqual(expected_columns, list(details.columns))

@@ -1,4 +1,4 @@
-"""Regression tests for the opt-in joint MP/Pareto survival-slope fit."""
+"""Regression tests for the joint MP/Pareto survival-slope fit."""
 import unittest
 from unittest.mock import patch
 
@@ -126,13 +126,13 @@ class SharpMPTest(unittest.TestCase):
         defaults = dict(min_evals=12, plot=False, svd_method="accurate")
         return x, watcher, defaults
 
-    def test_analyze_opt_in_and_unchanged_default(self):
+    def test_analyze_defaults_to_wwfit_and_slope_mp_is_opt_in(self):
         _, watcher, defaults = self._model_fixture()
-        legacy = watcher.analyze(**defaults)
-        explicit = watcher.analyze(pl_package="ww", **defaults)
-        for column in ("alpha", "xmin", "D", "num_pl_spikes"):
-            np.testing.assert_allclose(legacy[column], explicit[column])
-        self.assertNotIn("sharp_mp_q", legacy.columns)
+        default = watcher.analyze(ERG=True, **defaults)
+        explicit = watcher.analyze(pl_package="ww", ERG=True, **defaults)
+        self.assertTrue(default.equals(explicit))
+        self.assertTrue(np.isfinite(default.sigma.iloc[0]))
+        self.assertNotIn("sharp_mp_q", default)
         result = watcher.analyze(pl_package="sharp_mp", ERG=True, **defaults)
         self.assertEqual(len(result), 1)
         self.assertEqual(result.status.iloc[0], "success")
@@ -141,6 +141,18 @@ class SharpMPTest(unittest.TestCase):
         self.assertIn("ERG_gap", result.columns)
         self.assertTrue(np.isnan(result.sigma.iloc[0]))
         self.assertNotIn("ERG_gap", watcher.analyze(pl_package="sharp_mp", **defaults))
+
+    def test_explicit_ww_preserves_mle_on_overlapping_bulk_and_tail(self):
+        _, watcher, defaults = self._model_fixture()
+        legacy = watcher.analyze(pl_package="ww", **defaults)
+        self.assertNotIn("sharp_mp_q", legacy.columns)
+        row = legacy.iloc[0]
+        self.assertEqual(row.status, "success")
+        # WeightWatcher 0.9.3's MLE selected 19 modes on this same fixture.
+        self.assertEqual(row.num_pl_spikes, 19)
+        np.testing.assert_allclose(
+            [row.alpha, row.xmin, row.D, row.sigma],
+            [3.28369758, 1.59280965, .05049747, .52391616], rtol=1e-5)
 
     def test_analyze_erg_and_detx_share_fitted_gauge(self):
         x, watcher, defaults = self._model_fixture()
@@ -176,9 +188,9 @@ class SharpMPTest(unittest.TestCase):
         scale = row.xmin * np.exp(1 / (row.alpha - 1))
         np.testing.assert_allclose(plotted, np.log10([row.detX_val / scale, row.xmin / scale]))
 
-    def test_default_erg_keeps_frobenius_scale(self):
+    def test_explicit_mle_erg_keeps_frobenius_scale(self):
         x, watcher, defaults = self._model_fixture()
-        old = watcher.analyze(ERG=True, **defaults).iloc[0]
+        old = watcher.analyze(pl_package="ww", ERG=True, **defaults).iloc[0]
         rank, idx = detX_constraint(np.sort(x))
         self.assertEqual(old.detX_num, rank)
         self.assertEqual(old.ERG_gap, rank - old.num_pl_spikes)

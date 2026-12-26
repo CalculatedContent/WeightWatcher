@@ -39,7 +39,9 @@ def test_filtered_convolution_fft_only_transforms_requested_layer(monkeypatch, s
 
     monkeypatch.setattr(np.fft, "fft2", record_fft)
     watcher = WeightWatcher(model=model.state_dict() if state_dict else model)
-    rows = watcher.analyze(layers=[1], conv2d_fft=True, plot=False, svd_method="accurate")
+    # The FFT pools several slices, so this historical alpha uses the MLE.
+    rows = watcher.analyze(layers=[1], conv2d_fft=True, plot=False, svd_method="accurate",
+                           pl_package="ww")
     assert calls == [(8, 3, 3, 3)]
     assert rows.layer_id.tolist() == [1]
     assert rows.num_evals.tolist() == [3 * 8 * 3]

@@ -126,6 +126,7 @@ def test_silverstein_public_fit_tuple_and_failure():
 
 
 @pytest.mark.parametrize("package,fixture", [
+    (None, lambda: slope_fixture(2.3)),
     ("sharp_mp", lambda: slope_fixture(2.3)),
     ("silverstein", population_fixture),
 ])
@@ -139,10 +140,17 @@ def test_both_erg_gauges_end_to_end(package, fixture):
         model[0].weight[:, :m].copy_(torch.diag(torch.from_numpy(np.sqrt(x))))
     watcher = WeightWatcher(model=model)
     opts = dict(min_evals=12, plot=False, svd_method="accurate")
-    old_default = watcher.analyze(ERG=True, **opts).iloc[0]
-    assert "ERG_gap_new" not in old_default.index
-    r = watcher.analyze(pl_package=package, ERG=True, **opts).iloc[0]
+    mle = watcher.analyze(pl_package="ww", ERG=True, **opts).iloc[0]
+    assert "ERG_gap_new" not in mle.index
+    if package is not None:
+        opts["pl_package"] = package
+    r = watcher.analyze(ERG=True, **opts).iloc[0]
     assert r.status == "success"
+    if package is None:
+        assert r.index.equals(mle.index)
+        for key in ("alpha", "xmin", "sigma", "num_pl_spikes", "num_ERG_spikes", "ERG_gap"):
+            np.testing.assert_allclose(r[key], mle[key])
+        return
     assert r.pl_backend_used == "cpu"
     old_rank, _ = detX_constraint(np.sort(x))
     assert r.num_ERG_spikes_old == old_rank

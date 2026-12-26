@@ -28,13 +28,16 @@ def watcher_for(*matrices):
     return WeightWatcher(model=torch.nn.Sequential(*layers))
 
 
-@pytest.mark.parametrize('backend', ['ww', 'sharp_mp'])
+@pytest.mark.parametrize('backend', ['ww', 'sharp_mp', None],
+                         ids=['mle', 'slope-mp', 'default'])
 @pytest.mark.parametrize('method', ['accurate', 'fast'])
 def test_mode_table_and_analysis_agree_without_changing_fit_or_erg(backend, method):
     watcher = watcher_for(projection())
     weights = watcher.model[0].weight.detach().clone()
-    opts = dict(plot=False, pl_package=backend, svd_method=method)
-    reference = watcher.analyze(ERG=True, **opts).iloc[0]
+    opts = dict(plot=False, svd_method=method)
+    reference = watcher.analyze(ERG=True, pl_package=backend or 'ww', **opts).iloc[0]
+    if backend is not None:
+        opts['pl_package'] = backend
     thresholds = MappingProxyType({'u': 3.3, 'v': 3.6})
     modes = watcher.analyze_vectors(vector_entropy_thresholds=thresholds, **opts)
     row = watcher.analyze(vectors=True, ERG=True, vector_entropy_thresholds=thresholds, **opts).iloc[0]

@@ -390,8 +390,8 @@ def _tail_score(window, aspect, row):
     return _conditional_ks(cf)
 
 
-def _rank_profile(eigenvalues, omit_top=0):
-    """Return the resolved fit sample and full-spectrum energy diagnostics."""
+def _rank_profile(eigenvalues, omit_top=0, *, include_spectral=True):
+    """Resolve the fit sample. Standalone calls also report full-spectrum metrics."""
     full = np.sort(np.asarray(eigenvalues, dtype=np.float64))
     if (full.ndim != 1 or not full.size or not np.isfinite(full).all()
             or full[0] < 0 or not 0 <= omit_top <= len(full) // 2):
@@ -399,26 +399,16 @@ def _rank_profile(eigenvalues, omit_top=0):
     sample = full[:len(full) - omit_top]
     cutoff = float(sample[-1] * 1e-12)
     first = int(np.searchsorted(sample, cutoff, side="right"))
-    # Energy probabilities are squared singular values normalized by their sum.
-    # Keep small modes and omitted leading modes in this independent diagnostic.
-    if full[-1] > 0:
-        p = full[::-1] / full[-1]
-        p = p[p > 0]
-        p /= p.sum()
-        effective = float(np.exp(-np.dot(p, np.log(p))))
-        rank99 = int(np.searchsorted(np.cumsum(p), .99) + 1)
-    else:
-        effective, rank99 = 0., 0
-    return sample[first:], dict(
-        original_rank=len(full), fit_rank=len(sample) - first,
-        excluded_modes=first, resolution_cutoff=cutoff,
-        rank_deficient=bool(np.any(full <= full[-1] * 1e-12)),
-        energy_effective_rank=effective, energy_rank99=rank99,
-        rank_collapse=effective / len(full) <= .10)
+    profile = dict(fit_rank=len(sample) - first, excluded_modes=first, resolution_cutoff=cutoff)
+    if include_spectral:
+        from .RMT_Util import spectral_rank_metrics
+        profile.update(spectral_rank_metrics(full))
+    return sample[first:], profile
 
 
 def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
-                    init=None, objective="cdf", fix_alpha=False, onset_l2=0.):
+                    init=None, objective="cdf", fix_alpha=False, onset_l2=0.,
+                    include_spectral=True):
     """Initialize a population fit from Slope-MP or the full AD grid.
 
     Filter modes at or below 1e-12 times the retained maximum before
@@ -458,7 +448,7 @@ def fit_silverstein(eigenvalues, matrix_shape, *, omit_top=0, backend="cpu",
             or not np.isfinite(full).all() or np.any(full < 0)
             or not 0 <= omit_top <= m // 2):
         raise ValueError("Invalid complete spectrum or leading-mode omission")
-    y, rank = _rank_profile(full, omit_top)
+    y, rank = _rank_profile(full, omit_top, include_spectral=include_spectral)
     if len(y) < 20:
         raise ValueError("Silverstein requires at least 20 positive, resolved modes")
 

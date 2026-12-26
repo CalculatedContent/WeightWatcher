@@ -12,12 +12,12 @@ from weightwatcher import WeightWatcher, WW_sharp_mp as sharp
 
 
 @pytest.mark.parametrize("options", [
-    dict(inverse=True), dict(intra=True), dict(xmax="force"), dict(fix_fingers="clip_xmax"),
+    dict(inverse=True), dict(intra=True), dict(xmax="force"), dict(fix_fingers="xmin_peak"), dict(fix_fingers="clip_xmax", xmax=-1),
 ])
 def test_unsupported_sharp_options_fail_before_layer_iteration(options):
     watcher = watcher_for(np.eye(32))
     with patch.object(watcher, "make_layer_iterator") as iterate, pytest.raises(
-            Exception, match="params not valid"):
+            ValueError, match="Invalid option"):
         watcher.analyze(pl_package="sharp_mp", plot=False, **options)
     iterate.assert_not_called()
 
@@ -87,13 +87,21 @@ def test_unresolved_candidate_is_diagnostic_only(converged, outliers, error):
     assert error in details["sharp_mp_error"]
 
 
-def test_pooled_convolution_fails_before_optimization():
+@pytest.mark.parametrize("options", [{}, {"pl_package": "sharp_mp"}],
+                         ids=["default", "explicit-slope-mp"])
+def test_pooled_convolution_uses_wwfit_by_default_and_rejects_slope_mp(options):
     with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(42)
         model = torch.nn.Sequential(torch.nn.Conv2d(16, 32, 2, bias=False))
     with patch.object(sharp, "least_squares") as solver:
         row = WeightWatcher(model=model).analyze(
-            pl_package="sharp_mp", ERG=True, svd_method="accurate", plot=False).iloc[0]
+            ERG=True, svd_method="accurate", plot=False, **options).iloc[0]
     solver.assert_not_called()
+    if not options:
+        assert row.status == "success"
+        assert "sharp_mp_error" not in row.index
+        assert np.isfinite(row.sigma) and row.num_evals == 64
+        return
     assert row.status == "failed"
     assert "one complete" in row.sharp_mp_error
     assert np.isnan(row.ERG_gap)

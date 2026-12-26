@@ -6,11 +6,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.5] - Unreleased
+
+### Changed
+
+- `analyze()`, `analyze_vectors()` and `fit_powerlaw()` again use WWFit MLE (`pl_package="ww"`) by default, as in 0.9.3. Select `pl_package="sharp_mp"` to reproduce the 0.9.4 default.
+
 ### Added
+
+- `analyze(pl_package=None)` computes [shared weight and spectral statistics](./README.md#shared-spectral-metrics) with no power-law fit. `describe()` keeps its existing output. `analyze_vectors(pl_package=None)` leaves vector modes unclassified.
+- `enable_stats=True` adds `weight_mean`, `weight_variance` (population) and `weight_excess_kurtosis` before normalization, excluding biases. Set it to `False` to skip weight and spectral statistics while retaining any requested fits.
+- `analyze(pl_package=None, enable_stats=False)` returns layer metadata and skips the SVD unless another requested analysis needs it. The reserved `tail_stats=False` option has no effect with either value.
+- The DataFrame reports `original_rank`, `rank_deficient`, `energy_effective_rank`, `energy_rank99` and `rank_collapse` once per layer, including when fitting is disabled. Use these names in place of the five Silverstein-prefixed columns. Direct Silverstein dictionaries retain their existing keys.
+- `analyze()` accepts a list, tuple or one-dimensional NumPy array of distinct estimators. It computes each layer’s spectrum once and returns all fits in a single row. Each estimator applies finger correction independently.
+- The configured default, when selected, keeps its original columns and sets the vector cutoff. Otherwise the first estimator does. Use `all_prefixes=True` to label every fit with `ww_mle_`, `pl_mle_`, `slp_mp_` or `slv_stn_`, even for a single estimator.
+- `get_summary()` excludes failed fits separately for each estimator’s exponent averages. See the [comparison example](./README.md#reading-fit-diagnostics).
+- `fix_fingers=True` selects `"clip_xmax"` for WWFit, powerlaw, Slope-MP and Silverstein. Finger correction remains off by default.
+- Slope-MP and Silverstein use the power-law dispatcher for the baseline and clipped fits. Their selected fit supplies the diagnostics, plot, vector cutoff and ERG rank. The original spectrum stays intact.
+- Invalid joint fit options identify the estimator and conflicting setting before layer analysis. Manual integer `xmax` is still available separately.
+- [Reading fit diagnostics](./README.md#reading-fit-diagnostics) shows how to inspect `sharp_mp_*` and `silverstein_*` columns, distinguish the two KS distances and retrieve the corresponding dictionaries for a direct fit.
+- Regression tests compare direct diagnostics with every corresponding column in `analyze()` and `get_details()` for successful and failed layers, with clipping disabled or enabled using either spelling. The eleven-value return format is unchanged.
+
+## [0.9.4] - 2026-12-21
+
+### Added
+
+- Regression tests compare default and explicit Slope-MP fits on synthetic and pretrained spectra. Historical MLE tests now request `pl_package="ww"` explicitly.
 
 - `silverstein_init="full_ad"` selects one Pareto start by full-spectrum Anderson–Darling distance across a grid of population models and scales. The layer output includes the normalized AD scores for the Pareto and best competing null model, the null model name and the number of grid candidates. The default Slope-MP search, local CDF objective and conditional KS rule remain unchanged. See the [full AD example](./README.md#full-spectrum-andersondarling-grid-search).
 
 ### Changed
+
+- **Slope-MP is now the default** for `analyze()`, `analyze_vectors()` and `fit_powerlaw()`. Omitting `pl_package` selects `"sharp_mp"`. For 0.9.3 MLE behavior, pass `pl_package="ww"`. See the [migration examples](./README.md#power-law-fits).
+- Slope-MP jointly fits a Marchenko–Pastur bulk and a Pareto tail. This can change `alpha`, `xmin`, `num_pl_spikes` and `ERG_gap`. The fit reports `sigma` as NaN. MLE retains its standard error and Frobenius ERG normalization.
+- Supply `matrix_shape=(M, N)` for direct Slope-MP fits. A complete matrix spectrum with at least 12 resolved positive modes is required. Check `status` and `sharp_mp_error` for failed layers. There is no automatic switch to MLE. Select `"ww"` for pooled convolutions, inverse or intra-layer spectra and automatic finger clipping.
 
 - [PR #411](https://github.com/CalculatedContent/WeightWatcher/pull/411) excludes eigenvalues at or below 1e-12 times the retained maximum before Silverstein initialization, fitting and scoring. At least 20 resolved modes must remain. The fitted aspect ratio uses the resolved count divided by the larger matrix dimension. The original spectrum stays available for rank diagnostics.
 - Silverstein output now reports the original and fitted dimensions, excluded mode count, resolution cutoff, numerical deficiency, energy effective rank and 99% energy rank. The descriptive `silverstein_rank_collapse` flag marks energy effective rank at or below 10% of the original dimension. This flag does not control filtering.

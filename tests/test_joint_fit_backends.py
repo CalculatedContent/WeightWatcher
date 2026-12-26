@@ -146,6 +146,11 @@ def test_both_erg_gauges_end_to_end(package, fixture):
         opts["pl_package"] = package
     r = watcher.analyze(ERG=True, **opts).iloc[0]
     assert r.status == "success"
+    if package is None:
+        assert r.index.equals(mle.index)
+        for key in ("alpha", "xmin", "sigma", "num_pl_spikes", "num_ERG_spikes", "ERG_gap"):
+            np.testing.assert_allclose(r[key], mle[key])
+        return
     assert r.pl_backend_used == "cpu"
     old_rank, _ = detX_constraint(np.sort(x))
     assert r.num_ERG_spikes_old == old_rank

@@ -15,6 +15,7 @@ CLIP = dict(fix_fingers="clip_xmax")
 
 
 def direct(x, **opts):
+    opts.setdefault("pl_package", "sharp_mp")
     return ww.WeightWatcher().fit_powerlaw(x, matrix_shape=SHAPE, plot=False, **opts)
 
 
@@ -66,7 +67,7 @@ def test_invalid_clip_settings_rejected_before_any_fit(options):
     with patch.object(sharp, "fit_sharp_mp") as solver, pytest.raises(ValueError):
         direct(mixture_fixture(), **CLIP, **options)
     solver.assert_not_called()
-    params = {**ww.DEFAULT_PARAMS, ww.FIX_FINGERS: ww.CLIP_XMAX}
+    params = {**ww.DEFAULT_PARAMS, ww.PL_PACKAGE: "sharp_mp", ww.FIX_FINGERS: ww.CLIP_XMAX}
     params.update({ww.MAX_FINGERS if k == "max_fingers" else k: v for k, v in options.items()})
     assert not ww.WeightWatcher.valid_params(params)
 

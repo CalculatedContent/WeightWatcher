@@ -1,4 +1,4 @@
-"""Regression tests for the default joint MP/Pareto survival-slope fit."""
+"""Regression tests for the joint MP/Pareto survival-slope fit."""
 import unittest
 from unittest.mock import patch
 
@@ -126,20 +126,21 @@ class SharpMPTest(unittest.TestCase):
         defaults = dict(min_evals=12, plot=False, svd_method="accurate")
         return x, watcher, defaults
 
-    def test_analyze_defaults_to_slope_mp(self):
+    def test_analyze_defaults_to_wwfit_and_slope_mp_is_opt_in(self):
         _, watcher, defaults = self._model_fixture()
-        result = watcher.analyze(ERG=True, **defaults)
-        explicit = watcher.analyze(pl_package="sharp_mp", ERG=True, **defaults)
-        for column in ("alpha", "xmin", "D", "num_pl_spikes", "sharp_mp_q",
-                       "num_ERG_spikes", "ERG_gap"):
-            np.testing.assert_allclose(result[column], explicit[column])
+        default = watcher.analyze(ERG=True, **defaults)
+        explicit = watcher.analyze(pl_package="ww", ERG=True, **defaults)
+        self.assertTrue(default.equals(explicit))
+        self.assertTrue(np.isfinite(default.sigma.iloc[0]))
+        self.assertNotIn("sharp_mp_q", default)
+        result = watcher.analyze(pl_package="sharp_mp", ERG=True, **defaults)
         self.assertEqual(len(result), 1)
         self.assertEqual(result.status.iloc[0], "success")
         self.assertAlmostEqual(result.alpha.iloc[0], 2.3, delta=.08)
         self.assertEqual(result.num_pl_spikes.iloc[0], result.sharp_mp_posterior_k.iloc[0])
         self.assertIn("ERG_gap", result.columns)
         self.assertTrue(np.isnan(result.sigma.iloc[0]))
-        self.assertNotIn("ERG_gap", watcher.analyze(**defaults))
+        self.assertNotIn("ERG_gap", watcher.analyze(pl_package="sharp_mp", **defaults))
 
     def test_explicit_ww_preserves_mle_on_overlapping_bulk_and_tail(self):
         _, watcher, defaults = self._model_fixture()

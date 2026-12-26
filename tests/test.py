@@ -158,8 +158,8 @@ class Test_ValidParams(Test_Base):
         
         
         
-    def test_slope_mp_default_options(self):
-        self.assertEqual(DEFAULT_PARAMS[PL_PACKAGE], SHARP_MP_POWERLAW_PACKAGE)
+    def test_default_and_explicit_fit_options(self):
+        self.assertEqual(DEFAULT_PARAMS[PL_PACKAGE], WW_POWERLAW)
         for xmax in (None, -1, 1):
             with self.subTest(xmax=xmax):
                 params = {**DEFAULT_PARAMS, XMAX: xmax}
@@ -178,9 +178,9 @@ class Test_ValidParams(Test_Base):
         for option in ({INVERSE: True, VECTORS: False}, {FIX_FINGERS: CLIP_XMAX, INVERSE: True, VECTORS: False}):
             with self.subTest(option=option):
                 params = {**DEFAULT_PARAMS, **option}
-                self.assertFalse(ww.WeightWatcher.valid_params(params))
-                params[PL_PACKAGE] = WW_POWERLAW
                 self.assertTrue(ww.WeightWatcher.valid_params(params))
+                params[PL_PACKAGE] = SHARP_MP_POWERLAW_PACKAGE
+                self.assertFalse(ww.WeightWatcher.valid_params(params))
 
     def test_invalid_PL_package_settings(self):
         params = DEFAULT_PARAMS.copy()
@@ -5214,15 +5214,16 @@ class Test_PowerLaw(Test_Base):
 
         self._check_fit_optimality(fit)
 
-    def test_default_slope_mp_fit_attributes(self):
-        """Check the default fit against Slope-MP on the same ResNet18 classifier."""
+    def test_slope_mp_fit_attributes(self):
+        """Compare explicit Slope-MP with the solver on the same ResNet18 classifier."""
         from weightwatcher.WW_sharp_mp import fit_sharp_mp
 
         shape = tuple(self.model.fc.weight.shape)
         for omit in (0, 1):
             with self.subTest(omit=omit):
                 reference = fit_sharp_mp(self.evals, shape, omit_top=omit)
-                details = self.watcher.analyze(layers=[67], xmax=-omit or None)
+                details = self.watcher.analyze(layers=[67], xmax=-omit or None,
+                                               pl_package=SHARP_MP_POWERLAW_PACKAGE)
                 row = details.iloc[0]
                 self.assertEqual(row.status, "success", row.sharp_mp_error)
                 self.assertEqual(row.sharp_mp_omitted_top, omit)
@@ -5301,10 +5302,11 @@ class Test_Pandas(Test_Base):
         self.assertEqual(len(expected_columns), len(details.columns))
         self.assertEqual(expected_columns, list(details.columns))
         
-    def test_column_names_default_slope_mp(self):
-        """The new default keeps the WWFit columns and adds joint-fit diagnostics."""
+    def test_column_names_default_and_slope_mp(self):
+        """The default retains WWFit columns. Explicit Slope-MP adds diagnostics."""
         legacy = self.watcher.analyze(layers=[67], pl_package=WW_POWERLAW)
-        default = self.watcher.analyze(layers=[67])
+        pd.testing.assert_frame_equal(self.watcher.analyze(layers=[67]), legacy)
+        slope = self.watcher.analyze(layers=[67], pl_package=SHARP_MP_POWERLAW_PACKAGE)
         extra = [
             "pl_backend_used", "pl_fit_precision", "sharp_mp_alpha_at_bound",
             "sharp_mp_bulk_ks", "sharp_mp_bulk_mean", "sharp_mp_candidate_alpha",
@@ -5315,7 +5317,7 @@ class Test_Pandas(Test_Base):
             "sharp_mp_top_k",
         ]
         expected = ["layer_id", "name"] + sorted(list(legacy.columns[2:]) + extra)
-        self.assertEqual(list(default.columns), expected)
+        self.assertEqual(list(slope.columns), expected)
 
     def test_column_names_analyze_fix_fingers(self):
         expected_columns = ['layer_id', 'name', 'D', 'M', 'N', 'Q', 'alpha',
@@ -5355,9 +5357,9 @@ class Test_Pandas(Test_Base):
         actual = self.watcher.analyze(layers=[67], detX=False, ERG=True, pl_package=WW_POWERLAW)
         pd.testing.assert_frame_equal(actual, expected)
 
-    def test_default_slope_mp_erg_alias(self):
+    def test_slope_mp_erg_alias(self):
         expected = self.watcher.analyze(layers=[67], detX=True, pl_package=SHARP_MP_POWERLAW_PACKAGE)
-        actual = self.watcher.analyze(layers=[67], ERG=True)
+        actual = self.watcher.analyze(layers=[67], ERG=True, pl_package=SHARP_MP_POWERLAW_PACKAGE)
         pd.testing.assert_frame_equal(actual, expected)
         for field in ("sharp_mp_erg_retained", "sharp_mp_erg_log_scale",
                       "ERG_gap_old", "ERG_gap_new", "num_ERG_spikes_old", "num_ERG_spikes_new"):

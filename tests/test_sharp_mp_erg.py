@@ -138,7 +138,7 @@ def test_erg_uses_one_fit_and_leaves_model_and_legacy_results_intact(flags):
     original = watcher.analyze(pl_package="ww", **opts)
     with patch.object(sharp, "fit_sharp_mp", wraps=sharp.fit_sharp_mp) as fit, \
             patch.object(np.random, "shuffle", np.random.RandomState(403).shuffle):
-        row = watcher.analyze(detX=True, mp_fit=True, **flags, **opts).iloc[0]
+        row = watcher.analyze(pl_package="sharp_mp", detX=True, mp_fit=True, **flags, **opts).iloc[0]
         fit.assert_called_once()
     assert row.status == "success"
     assert row.num_traps == row.rand_num_spikes

@@ -26,11 +26,11 @@ def watcher():
     return WeightWatcher(model=torch.nn.Sequential(layer))
 
 
-def test_default_clipping_matches_manual_slope_fit_and_propagates_to_vectors(watcher):
+def test_clipping_matches_manual_slope_fit_and_propagates_to_vectors(watcher):
     before = watcher.model[0].weight.detach().clone()
-    clip = dict(fix_fingers=True, max_fingers=1)
+    clip = dict(pl_package="sharp_mp", fix_fingers=True, max_fingers=1)
     with patch("weightwatcher.WW_powerlaw.WWFit") as mle:
-        raw = watcher.analyze(**OPTIONS).iloc[0]
+        raw = watcher.analyze(pl_package="sharp_mp", **OPTIONS).iloc[0]
         manual = watcher.analyze(pl_package="sharp_mp", xmax=-1, ERG=True, **OPTIONS).iloc[0]
         row = watcher.analyze(vectors=True, ERG=True, **clip, **OPTIONS).iloc[0]
         modes = watcher.analyze_vectors(**clip, **OPTIONS)

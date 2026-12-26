@@ -8,8 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.9.5] - Unreleased
 
+### Changed
+
+- `analyze()`, `analyze_vectors()` and `fit_powerlaw()` again use WWFit MLE (`pl_package="ww"`) by default, as in 0.9.3. Select `pl_package="sharp_mp"` to reproduce the 0.9.4 default.
+
 ### Added
 
+- `analyze()` accepts a list, tuple or one-dimensional NumPy array of distinct estimators. It computes each layer’s spectrum once and returns all fits in a single row. Each estimator applies finger correction independently.
+- The configured default, when selected, keeps its original columns and sets the vector cutoff. Otherwise the first estimator does. Use `all_prefixes=True` to label every fit with `ww_mle_`, `pl_mle_`, `slp_mp_` or `slv_stn_`, even for a single estimator.
+- `get_summary()` excludes failed fits separately for each estimator’s exponent averages. See the [comparison example](./README.md#reading-fit-diagnostics).
 - `fix_fingers=True` selects `"clip_xmax"` for WWFit, powerlaw, Slope-MP and Silverstein. Finger correction remains off by default.
 - Slope-MP and Silverstein use the power-law dispatcher for the baseline and clipped fits. Their selected fit supplies the diagnostics, plot, vector cutoff and ERG rank. The original spectrum stays intact.
 - Invalid joint fit options identify the estimator and conflicting setting before layer analysis. Manual integer `xmax` is still available separately.

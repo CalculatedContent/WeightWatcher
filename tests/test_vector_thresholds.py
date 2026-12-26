@@ -35,7 +35,7 @@ def test_mode_table_and_analysis_agree_without_changing_fit_or_erg(backend, meth
     watcher = watcher_for(projection())
     weights = watcher.model[0].weight.detach().clone()
     opts = dict(plot=False, svd_method=method)
-    reference = watcher.analyze(ERG=True, pl_package=backend or 'sharp_mp', **opts).iloc[0]
+    reference = watcher.analyze(ERG=True, pl_package=backend or 'ww', **opts).iloc[0]
     if backend is not None:
         opts['pl_package'] = backend
     thresholds = MappingProxyType({'u': 3.3, 'v': 3.6})

@@ -25,8 +25,8 @@ Install the framework your model uses. WeightWatcher runs on CPU.
 
 ## Usage
 
-Start with a trained model loaded as `model`. In WeightWatcher 0.9.5,
-`analyze()` uses [Slope-MP](#slope-mp) by default.
+Start with a trained model loaded as `model`. WeightWatcher 0.9.5 uses
+WWFit, its maximum likelihood estimator (MLE), by default.
 
 ```python
 import weightwatcher as ww
@@ -36,15 +36,10 @@ details = watcher.analyze()
 print(details[["name", "alpha", "status"]].round(3))
 ```
 
-Each row describes one layer. Read `status` first. For a successful fit,
-`alpha` estimates the power-law exponent of the large eigenvalues of the
-layer’s weight correlation matrix. Compare the same layer across checkpoints
-using the same estimator. A failed fit has `alpha = -1`. To see why, run
-
-```python
-failed = details["status"] == "failed"
-print(details.loc[failed, ["name", "sharp_mp_error"]])
-```
+Each row describes one layer. When `status` is `"success"`, `alpha` estimates
+the power-law exponent of the largest eigenvalues of the layer’s weight
+correlation matrix. A failed fit has `alpha = -1`. Compare the same layer
+across checkpoints using the same estimator.
 
 <details>
 <summary>Try a pretrained model with Torchvision</summary>
@@ -58,7 +53,7 @@ import weightwatcher as ww
 model = models.vgg19_bn(weights="DEFAULT")
 watcher = ww.WeightWatcher(model=model)
 # Fit the dense layers with Slope-MP. Use pl_package="ww" for pooled Conv2D.
-details = watcher.analyze(layers=[ww.LAYER_TYPE.DENSE], traps=True)
+details = watcher.analyze(layers=[ww.LAYER_TYPE.DENSE], pl_package="sharp_mp", traps=True)
 cols = ["name", "alpha", "status", "num_traps"]
 print(details[cols].round(3))
 print(watcher.get_summary(details))
@@ -68,10 +63,11 @@ print(watcher.get_summary(details))
 
 ### Correlation traps
 
-To check for correlation traps, repeat the analysis with `traps=True`.
+Set `traps=True` to count correlation traps. This example uses
+[Slope-MP](#slope-mp) to estimate `alpha`.
 
 ```python
-details = watcher.analyze(traps=True)
+details = watcher.analyze(pl_package="sharp_mp", traps=True)
 print(details[["name", "alpha", "status", "num_traps"]].round(3))
 ```
 
@@ -184,13 +180,15 @@ print(fits[["layer_id", "status", "alpha", "xmin", "num_traps", "ERG_gap"]])
 <summary>Choose layers, estimators, and other analyses</summary>
 
 Combine options in one call, such as `watcher.analyze(traps=True, ERG=True)`.
-Choose one `pl_package` per call.
+Use `pl_package` to choose one estimator or [compare several](#reading-fit-diagnostics).
 
 | Option | What you get |
 | --- | --- |
 | `traps=True` | [Correlation traps](#correlation-traps) per layer (`num_traps`) |
-| `pl_package="sharp_mp"` | **[Slope-MP](#slope-mp) (default)** fits the bulk and tail together |
-| `pl_package="ww"` | [MLE](#power-law-fits) for compatibility with 0.9.3 |
+| `pl_package="ww"` | **[WWFit MLE](#power-law-fits) (default)** estimates the power-law tail |
+| `pl_package="sharp_mp"` | [Slope-MP](#slope-mp) fits the bulk and tail together |
+| `pl_package=["ww", "sharp_mp"]` | Both fits in one row per layer |
+| `all_prefixes=True` | Label every fit column with its estimator |
 | `fix_fingers=True` | [Check for an unstable tail fit](#optional-finger-correction) and compare `raw_alpha` with `alpha` |
 | `mp_fit=True` | [MP fit](#fit-the-mp-bulk-separately) and `num_spikes` before shuffling |
 | `ERG=True` | [Trace-log crossing](#erg-gap) and `ERG_gap` |
@@ -213,13 +211,14 @@ Choose one `pl_package` per call.
 
 ## Power-law fits
 
-In 0.9.5, `analyze()`, `analyze_vectors()` and `fit_powerlaw()` default to
-Slope-MP. The fitted cutoff `xmin`, exponent `alpha`, tail count and ERG gap
-can change for the same weights. Use the same estimator across checkpoints.
+Version 0.9.5 restores the 0.9.3 default, WWFit (`pl_package="ww"`), for
+`analyze()`, `analyze_vectors()` and `fit_powerlaw()`. To reproduce the
+0.9.4 default, select Slope-MP explicitly. The estimator can change
+`xmin`, `alpha`, the tail count and the ERG gap for the same weights.
 
 ```python
-slope = watcher.analyze()                 # Same as pl_package="sharp_mp"
-mle = watcher.analyze(pl_package="ww")    # WeightWatcher 0.9.3 default
+mle = watcher.analyze()
+slope = watcher.analyze(pl_package="sharp_mp")
 ```
 
 Choose MLE for pooled Conv2D spectra, inverse spectra or intra-layer analysis.
@@ -227,26 +226,74 @@ For precomputed eigenvalues, supply the original matrix dimensions to Slope-MP.
 MLE also works without the shape.
 
 ```python
-slope_fit = watcher.fit_powerlaw(evals, matrix_shape=(M, N), plot=False)
-mle_fit = watcher.fit_powerlaw(evals, pl_package="ww", plot=False)
+mle_fit = watcher.fit_powerlaw(evals, plot=False)
+slope_fit = watcher.fit_powerlaw(evals, pl_package="sharp_mp", matrix_shape=(M, N), plot=False)
 ```
 
 Use `watcher.get_summary(details)` for averages across layers.
 
 ### Reading fit diagnostics
 
-`analyze()` returns a pandas DataFrame. `watcher.get_details()` retrieves the
-most recent one without running the fit again. Keep the returned DataFrame
-if you plan to compare it with another run.
+`analyze()` computes each layer’s spectrum once and returns one row per layer
+in a flat pandas DataFrame. `watcher.get_details()` retrieves the most recent
+result without repeating the analysis.
+
+<details>
+<summary>Compare WWFit and Slope-MP before and after finger correction</summary>
+
+Each estimator checks the same spectrum independently. Use both status
+columns to select layers where both fits succeeded.
+
+```python
+fits = watcher.analyze(pl_package=["ww", "sharp_mp"], fix_fingers=True,
+                       all_prefixes=True)
+ok = (fits["ww_mle_status"] == "success") & (fits["slp_mp_status"] == "success")
+cols = ["name", "ww_mle_raw_alpha", "ww_mle_alpha", "ww_mle_xmax",
+        "slp_mp_raw_alpha", "slp_mp_alpha", "slp_mp_xmax"]
+print(fits.loc[ok, cols].round(3).to_string(index=False))
+print(watcher.get_summary(fits.loc[ok]))
+```
+
+Compare each method’s `raw_alpha` with its selected `alpha`. A zero
+`num_fingers` means it kept the original fit. Compare `xmax` to see whether
+the methods retained the same upper endpoint. Their finger counts follow
+[different conventions](#optional-finger-correction).
+
+`get_summary(fits)` excludes failed fits separately for each estimator’s
+exponent averages. Passing `fits.loc[ok]` compares the same layers.
+
+| `pl_package` name | Estimator | Prefix |
+| --- | --- | --- |
+| `"ww"` | WWFit MLE | `ww_mle_` |
+| `"powerlaw"` | External powerlaw package | `pl_mle_` |
+| `"sharp_mp"` | Slope-MP | `slp_mp_` |
+| `"silverstein"` | Silverstein | `slv_stn_` |
+
+With `all_prefixes=False` (the default), the primary fit keeps its usual
+column names. The configured default is primary whenever selected, regardless
+of order. Otherwise, the first estimator is primary. For example,
+`["sharp_mp", "ww"]` gives `alpha` for WWFit and `slp_mp_alpha` for Slope-MP.
+The primary fit sets the vector cutoff when `vectors=True`.
+
+`all_prefixes=True` labels every fit, even a single one. A diagnostic such as
+`sharp_mp_score` becomes `slp_mp_score`. Shared columns like `layer_id` and
+`name` keep their names.
+
+Only `analyze()` accepts multiple estimators. Pass distinct names in a
+nonempty list, tuple or one-dimensional NumPy array. Shared options must
+work with every selected estimator. For `analyze_vectors()` and
+`fit_powerlaw()`, pass one name.
+
+</details>
 
 <details>
 <summary>Read Slope-MP and Silverstein diagnostics by layer</summary>
 
-Each call runs one estimator. The extra columns use its name as a prefix.
+These single-estimator examples use the original diagnostic names.
 Choose a successful layer and check how many modes contributed to its fit.
 
 ```python
-slope = watcher.analyze()
+slope = watcher.analyze(pl_package="sharp_mp")
 ok = slope["status"] == "success"
 print(slope.loc[ok, ["name", "alpha", "num_pl_spikes", "D",
                      "sharp_mp_slope_rmse", "sharp_mp_score"]])
@@ -301,7 +348,8 @@ print(status, alpha, extra["silverstein_tail_ks"])
 ### Optional finger correction
 
 `fix_fingers=True` is shorthand for `fix_fingers="clip_xmax"` with any
-of the four estimators. The default is `False`. Each call uses one estimator.
+of the four estimators. The default is `False`. When comparing estimators,
+each selects its own fit.
 
 ```python
 details = watcher.analyze(pl_package="sharp_mp", fix_fingers=True)
@@ -386,7 +434,7 @@ number of retained modes.
 <summary>Normalization, crossing rule and worked example</summary>
 
 Slope-MP uses $g=x_{\min}\exp(1/(\alpha-1))$, which equals $e\,x_{\min}$
-at $\alpha=2$. The optional MLE retains its Frobenius normalization.
+at $\alpha=2$. WWFit uses Frobenius normalization.
 For Slope-MP and Silverstein, both the old and new rank gaps are reported.
 
 Slope-MP scans the full spectrum in descending order, retaining eigenvalues
@@ -869,9 +917,9 @@ details = watcher.analyze(min_evals=50, max_evals=500)
 
 #### Choose a power-law fit
 
-Use [Slope-MP](#slope-mp) by default or select `pl_package="ww"` for MLE.
-To estimate a population
-exponent, use [Silverstein](#silverstein-experimental) with
+Use the default WWFit MLE or select [Slope-MP](#slope-mp) with
+`pl_package="sharp_mp"`. To estimate a population exponent, use
+[Silverstein](#silverstein-experimental) with
 `pl_package="silverstein"`. For a truncated
 power law, use `pl_package="powerlaw"` with `fit="TPL"` or `fit="E_TPL"`.
 These fits report both the exponent `alpha` and the cutoff parameter `Lambda`.

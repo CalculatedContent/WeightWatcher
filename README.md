@@ -25,7 +25,7 @@ Install the framework your model uses. WeightWatcher runs on CPU.
 
 ## Usage
 
-Start with a trained model loaded as `model`. WeightWatcher 0.9.5 uses
+Start with a trained model loaded as `model`. WeightWatcher 0.9.6 uses
 WWFit, its maximum likelihood estimator (MLE), by default.
 
 ```python
@@ -60,6 +60,88 @@ print(watcher.get_summary(details))
 ```
 
 </details>
+
+### Attention blocks
+
+Pass `attention_blocks=True` to append two rows per query head. Ordinary layer
+analysis and the default WWFit estimator stay unchanged. To fit only the new
+rows with Slope-MP, select their IDs from the same model.
+
+```python
+catalog = watcher.describe(attention_blocks=True)
+ids = catalog.loc[catalog["is_synthetic"], "layer_id"].tolist()
+if ids:
+    heads = watcher.analyze(
+        attention_blocks=True, layers=ids, pl_package="sharp_mp", pl_backend="cpu"
+    )
+    print(heads[["attention_block_name", "attention_head_id", "attention_pair",
+                 "alpha", "status", "sharp_mp_top_k", "sharp_mp_posterior_k",
+                 "energy_effective_rank", "alignment_pct"]])
+    spectrum = watcher.get_ESD(layer=ids[0], attention_blocks=True)
+    product = watcher.get_Weights(layer=ids[0], attention_blocks=True)[0]
+```
+
+| Pair | Product in PyTorch storage order | Interpretation |
+| --- | --- | --- |
+| `OV` | `O[:, h] @ V[g, :]` | Value-to-output map. Its transpose is VO in row-vector notation. |
+| `QK` | `Q[h, :].T @ K[g, :]` | Raw query-key bilinear form, before scaling, normalization, positional encoding or softmax. |
+
+Here `h` selects a query head's channels and `g` selects the corresponding
+key/value channels. With grouped-query attention, consecutive query heads
+share the same KV head. The products use weights only and omit biases.
+
+- Use a PyTorch model, built Keras model, or local safetensors checkpoint
+  (including indexed shards). Supported layouts include separate projections,
+  BERT, nanoGPT, GPT-2, PyTorch MultiheadAttention and GPT-NeoX. Supply
+  `num_heads` and `num_kv_heads` if the model or `config.json` lacks the counts.
+  Repeat overrides on each call. Ambiguous or incomplete blocks produce warnings.
+- The default spectrum contains squared singular values. A thin QR decomposition
+  reduces the product to a head-sized matrix, omitting the structural zeros
+  from the larger model width. `min_evals` applies to that smaller dimension.
+  Experimental `attention_spectrum="singular"` changes units only for product rows.
+  For fit-only scans, `enable_stats=False` avoids forming dense products.
+- For a product $LR$ with shared dimension $d$, `weighted_alignment` is
+  $d\lVert LR\rVert_F^2/(\lVert L\rVert_F^2\lVert R\rVert_F^2)$.
+  `alignment_pct` is `100 * (weighted_alignment - 1)`. Its expected value
+  under a random orthogonal rotation between the factors is zero.
+  `alignment` is the cosine between the two shared-space Gram matrices.
+  `top_k_alignment` measures their leading subspace overlap and is undefined
+  for a tie at the cutoff. These diagnostics depend on the factors.
+- Check fit status and tail counts before averaging. `sharp_mp_top_k` counts
+  consecutive selected modes from the top. `sharp_mp_posterior_k` counts all
+  posterior-selected modes. For a checkpoint mean, weight each eligible head's
+  α by its `energy_effective_rank` and keep OV and QK separate.
+  `get_summary()` excludes synthetic rows unless `include_synthetic=True`.
+- `randomize=True` and `traps=True` shuffle entries of the full product.
+  For the OpenSci control, pass `attention_rotation` to insert an orthogonal
+  matrix between the two factors. This preserves each factor's singular values.
+  The option accepts a square matrix or a function of the block ID, query head
+  ID, pair and head dimension. The result is marked `attention_rotated=True`.
+
+For example, the following control reuses a reproducible random rotation for
+each head and pair across checkpoints. Change the draw number to resample.
+
+```python
+import numpy as np
+
+def rotation(block, head, pair, dim, draw=1):
+    seed = np.random.SeedSequence([42, block, head, int(pair == "QK"), draw])
+    u, r = np.linalg.qr(np.random.default_rng(seed).standard_normal((dim, dim)))
+    return u * np.where(np.diag(r) < 0, -1.0, 1.0)
+
+if ids:
+    control = watcher.analyze(
+        attention_blocks=True, layers=ids, attention_rotation=rotation,
+        pl_package="sharp_mp", pl_backend="cpu"
+    )
+```
+
+To repeat the offline regressions, set `WW_OPENSCI_ARCHIVE` to the path of
+`OpenSci_VO_QK_experiment.zip` for the learned and first-rotation checks or
+`WW_OPENSCI_STUDY` to the path of `GPT_VO_study.zip` for the wider VO refit.
+Run `python -m pytest tests/test_attention_opensci.py` with NumPy 2.3.5 and
+SciPy 1.17.0. The archive tests use the original experiment seeds. Other
+numerical libraries can change borderline fits and tail counts.
 
 ### Correlation traps
 
@@ -206,7 +288,7 @@ Use `pl_package` to choose one estimator or [compare several](#reading-fit-diagn
 <details>
 <summary>Version and documentation links</summary>
 
-**WeightWatcher 0.9.5** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
+**WeightWatcher 0.9.6** · [Analysis options](#analysis-options) · [Changelog](./Changelog.txt) · [Correlation trap guide](./docs_trap_features.md) · [Silverstein changes in PR #408](https://github.com/CalculatedContent/WeightWatcher/pull/408)
 
 </details>
 

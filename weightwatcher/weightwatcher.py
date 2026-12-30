@@ -735,7 +735,11 @@ class PyStateDictDir(PyStateDictLayer):
         #        notice: we could use layer_map from the other model
         #        need to skip layers if found
 
-        logger.debug(f"Buidling Layer for {model_dir}")    
+        if os.path.isfile(model_dir) and os.fspath(model_dir).endswith(".safetensors"):
+            return PyStateDictLayer.get_layer_iterator(
+                SafeTensorDict(glob.escape(os.fspath(model_dir))), start_id=start_id,
+                layer_map=layer_map, include_moe_experts=include_moe_experts)
+        logger.debug(f"Building layer for {model_dir}")
         if not os.path.exists(model_dir) or not os.path.isdir(model_dir):
             logger.fatal(f"Directory {model_dir} not found")    
             
@@ -1748,8 +1752,9 @@ class WWLayerIterator(ModelIterator):
                     is_supported = self.layer_supported(curr_layer)
                 if not is_skipped and is_supported:
                     logger.debug(f"creating lazy layer {curr_layer.layer_id}")
-                    metadata_only = (isinstance(curr_layer, SafeTensorProjection)
-                                     and self.params.get("describe_moe_metadata", False))
+                    metadata_only = (self.params.get("attention_metadata", False) or
+                                     (isinstance(curr_layer, SafeTensorProjection) and
+                                      self.params.get("describe_moe_metadata", False)))
                     ww_layer = WWLayer(curr_layer, layer_id=curr_layer.layer_id, params=self.params,
                                        make_weights=not metadata_only)
                     if metadata_only:
@@ -1760,8 +1765,9 @@ class WWLayerIterator(ModelIterator):
                 else:
                     logger.debug(f"skipping lazy layer {curr_layer.layer_id}")
             else:
-                # Avoid allocating the padded FFT grid for excluded convolutions.
-                if self.params.get(CONV2D_FFT) and self.apply_filters(curr_layer):
+                # Skip unwanted native matrices before a host copy when the
+                # caller selected specific synthetic products or FFT layers.
+                if (self.params.get(CONV2D_FFT) or self.params.get("attention_blocks")) and self.apply_filters(curr_layer):
                     continue
                 ww_layer = WWLayer(curr_layer, layer_id=curr_layer.layer_id, params=self.params)
                 is_skipped = self.apply_filters(ww_layer)
@@ -2533,7 +2539,10 @@ class WeightWatcher:
                 # we could dig inside the model and find the weight types, 
                 return FRAMEWORK.PYSTATEDICT
             
-            elif os.path.isdir(model):
+            elif (isinstance(model, (str, os.PathLike)) and os.path.isfile(model)
+                  and os.fspath(model).endswith(".safetensors")):
+                return FRAMEWORK.PYSTATEDICT_DIR
+            elif isinstance(model, (str, os.PathLike)) and os.path.isdir(model):
                 format, fileglob = WeightWatcher.infer_model_file_format(model)
                 if format in [MODEL_FILE_FORMATS.PYTORCH, MODEL_FILE_FORMATS.SAFETENSORS]:
                     return FRAMEWORK.PYSTATEDICT_DIR
@@ -2608,6 +2617,11 @@ class WeightWatcher:
             return format, fileglob
 
                  
+        # Some local exports split attention blocks into individually named shards.
+        fileglob = f"{model_dir}/*.safetensors"
+        if glob.glob(fileglob):
+            return MODEL_FILE_FORMATS.SAFETENSORS, fileglob
+
         format = UNKNOWN
         fileglob = UNKNOWN
             
@@ -2942,7 +2956,12 @@ class WeightWatcher:
                 sv = sv.flatten()
                 sv = np.sort(sv)
             else:
-                sv = svd_vals(W, method=params[SVD_METHOD])
+                # The head-sized reference calculation uses NumPy float64.
+                # Even roundoff in tiny modes can change a nonlinear tail fit.
+                if params.get("_attention_core"):
+                    sv = np.linalg.svd(W, compute_uv=False)
+                else:
+                    sv = svd_vals(W, method=params[SVD_METHOD])
                 sv = sv.flatten()
                 sv = np.sort(sv)[-n_comp:]
                 # TODO:  move to PL fit for robust estimator
@@ -2950,7 +2969,9 @@ class WeightWatcher:
                 #    #logger.info("chosing {} singular values from {} ".format(max_evals, len(sv)))
                 #    sv = np.random.choice(sv, size=max_evals)
     
-            if params[INTRA]:
+            if params.get("_singular_attention"):
+                evals = sv
+            elif params[INTRA]:
                 evals = sv
                 sv  = np.sqrt(sv)
             else:
@@ -3068,6 +3089,12 @@ class WeightWatcher:
         Wmats = ww_layer.Wmats
         n_comp = ww_layer.num_components
                                 
+        if getattr(ww_layer, "is_synthetic", False):
+            # The product is still available for statistics and randomization.
+            Wmats = [ww_layer.spectral_core * ww_layer.w_norm]
+            N = M = n_comp = ww_layer.head_dim
+            params = dict(params, _attention_core=True,
+                          _singular_attention=ww_layer.spectrum_type == "singular")
         evals, sv_max, sv_min, rank_loss = self.combined_eigenvalues(Wmats, N, M, n_comp, params)
         ww_layer.evals = evals
         if not params.get(ENABLE_STATS, True):
@@ -3113,6 +3140,8 @@ class WeightWatcher:
         Wmats = ww_layer.Wmats
         n_comp = ww_layer.num_components
         # Keep one shuffle with the same number of eigenvalues as the observed ESD.
+        if getattr(ww_layer, "spectrum_type", None) == "singular":
+            params = dict(params, _singular_attention=True)
         reference_evals = self.random_eigenvalues(Wmats, n_comp, 1, params)
         rand_evals = reference_evals
         if n_comp < 100:
@@ -3127,6 +3156,9 @@ class WeightWatcher:
         #  https://medium.com/@sourcedexter/how-to-find-the-similarity-between-two-probability-distributions-using-python-a7546e90a08d
         evals = ww_layer.evals
         if evals is not None and len(evals) > 0:
+            # Shuffling can lift the structural null space of a head product.
+            if getattr(ww_layer, "is_synthetic", False):
+                evals = np.pad(evals, (len(reference_evals) - len(evals), 0))
             value = jensen_shannon_distance(evals, reference_evals)
             ww_layer.add_column("rand_distance", value)
             
@@ -3349,6 +3381,8 @@ class WeightWatcher:
             # A pooled or partial spectrum is not the ESD of a single matrix.
             mats = ww_layer.Wmats
             shape = np.shape(mats[0]) if isinstance(mats, list) and len(mats) == 1 else ()
+            if getattr(ww_layer, "is_synthetic", False):
+                shape = ww_layer.spectral_core.shape
             details_key = ('silverstein_details' if pl_package == SILVERSTEIN_POWERLAW_PACKAGE
                            else 'sharp_mp_details')
             if pl_package == SILVERSTEIN_POWERLAW_PACKAGE:
@@ -3421,6 +3455,14 @@ class WeightWatcher:
         
         layer_iterator = None
         
+        if params.get("attention_blocks"):
+            from .attention import WWAttentionBlockIterator
+            if (stacked or intra or peft or not pool or base_model is not None
+                    or params.get("include_moe_experts") or params.get(FFT)):
+                raise ValueError("attention_blocks requires the standard pooled layer iterator "
+                                 "without intra, stacked, peft, base_model, FFT or MoE expansion")
+            return WWAttentionBlockIterator(self.model, self.framework, params, layers)
+
         if stacked:
             logger.info("Using Stacked Iterator (experimental)")
             Iterator_Class = WWStackedLayerIterator
@@ -3565,10 +3607,18 @@ class WeightWatcher:
                 silverstein_onset_l2=0.,
                 all_prefixes=False,
                 enable_stats=True,
-                tail_stats=False
+                tail_stats=False,
+                attention_blocks=False, attention_spectrum="squared",
+                num_heads=None, num_kv_heads=None, attention_rotation=None
                 ):
         """
         Analyze the weight matrices of a model.
+
+        attention_blocks=True appends OV and QK products for each recognized head.
+        attention_spectrum selects "squared" (default) or experimental "singular"
+        units for those rows only. num_heads and num_kv_heads override metadata.
+        attention_rotation optionally inserts an orthogonal matrix between the
+        factors. Supply a matrix or a function of (block_id, head_id, pair, head_dim).
 
         Parameters
         ----------
@@ -3772,6 +3822,11 @@ class WeightWatcher:
         if include_moe_experts:
             params["include_moe_experts"] = True
         
+        if (attention_blocks or attention_spectrum != "squared"
+                or num_heads is not None or num_kv_heads is not None or attention_rotation is not None):
+            from .attention import configure
+            configure(params, attention_blocks, attention_spectrum, num_heads, num_kv_heads,
+                      attention_rotation, metadata=False)
         params[MIN_EVALS] = min_evals 
         params[MAX_EVALS] = max_evals
         params[MAX_N] = max_N
@@ -3855,6 +3910,12 @@ class WeightWatcher:
         # never requests a spectrum or loads the weights of a metadata-only layer.
         needs_esd = (enable_stats or bool(fits) or params[MP_FIT] or params[RANDOMIZE]
                      or params[DETX] or params[PLOT])
+        if attention_blocks:
+            params["attention_metadata"] = not (needs_esd or vectors)
+            # Only entry statistics, full-space vectors and weight shuffles
+            # require the dense matrix. All fits use a head-sized QR core.
+            params["attention_full_product"] = bool(enable_stats or vectors or
+                                                    params[RANDOMIZE] or glorot_fix)
         if include_moe_experts and not (needs_esd or vectors):
             params["describe_moe_metadata"] = not (intra or stacked or peft or self.base_model is not None)
         layer_iterator = self.make_layer_iterator(model=self.model, layers=layers, params=params, base_model=self.base_model)     
@@ -4874,8 +4935,8 @@ class WeightWatcher:
         out.update(self._topk_mass_fractions(vec, ks=(1, 5, 10)))
         return out
     
-    def get_summary(self, details=None):
-        """Return metric averages, as dict, if available """
+    def get_summary(self, details=None, include_synthetic=False):
+        """Average ordinary layers. Set include_synthetic=True to count attention products too."""
         
         summary = {}
         if details is None:
@@ -4883,7 +4944,9 @@ class WeightWatcher:
         
         columns = []  
         if details is not None:
-             columns = details.columns
+            if not include_synthetic and "is_synthetic" in details:
+                details = details.loc[~details["is_synthetic"].eq(True)]
+            columns = details.columns
             
         for metric in ("log_norm", "log_spectral_norm", "stable_rank", "mp_softrank"):
             if metric in columns:
@@ -4948,7 +5011,9 @@ class WeightWatcher:
                 savefig=DEF_SAVE_DIR, ww2x=False, pool=True,
                 conv2d_fft=False,  fft=False, conv2d_norm=True, 
                 intra=False, channels=None, stacked=False,  start_ids=0,                 
-                base_model=None, peft=DEFAULT_PEFT, include_moe_experts=False):
+                base_model=None, peft=DEFAULT_PEFT, include_moe_experts=False,
+                attention_blocks=False, attention_spectrum="squared",
+                num_heads=None, num_kv_heads=None, attention_rotation=None):
         """
         Same as analyze() , but does not run the ESD or Power law fits
         
@@ -4976,6 +5041,11 @@ class WeightWatcher:
             params["include_moe_experts"] = True
             params["describe_moe_metadata"] = not (intra or stacked or peft or self.base_model is not None)
 
+        if (attention_blocks or attention_spectrum != "squared"
+                or num_heads is not None or num_kv_heads is not None or attention_rotation is not None):
+            from .attention import configure
+            configure(params, attention_blocks, attention_spectrum, num_heads, num_kv_heads,
+                      attention_rotation, metadata=True)
         params[MIN_EVALS] = min_evals 
         params[MAX_EVALS] = max_evals
         params[MAX_N] = max_N
@@ -5322,7 +5392,9 @@ class WeightWatcher:
                 sv = sv.flatten()
                 sv = np.sort(sv)[-n_comp:]    
                 
-                if params[INTRA]:
+                if params.get("_singular_attention"):
+                    evals = sv
+                elif params[INTRA]:
                     evals = sv
                     sv = np.sqrt(sv)
                 else:
@@ -5898,13 +5970,27 @@ class WeightWatcher:
         return alpha, Lambda, xmin, xmax, D, sigma, num_pl_spikes, num_fingers, raw_alpha, status, warning
     
     
-    def get_ESD(self, model=None, layer=None, random=False, params=None):
+    def get_ESD(self, model=None, layer=None, random=False, params=None,
+                    attention_blocks=False, attention_spectrum="squared",
+                    num_heads=None, num_kv_heads=None, attention_rotation=None):
         """Get the ESD (empirical spectral density) for the layer, specified by id or name)"""
         
         if params is None: params = DEFAULT_PARAMS.copy()
         
         self.set_model_(model)          
         
+        if (attention_blocks or attention_spectrum != "squared"
+                or num_heads is not None or num_kv_heads is not None or attention_rotation is not None):
+            from .attention import lookup
+            ww_layer = lookup(self, layer, params, attention_blocks, attention_spectrum,
+                              num_heads, num_kv_heads, attention_rotation, full_product=random)
+            if ww_layer is None:
+                return []
+            if random:
+                self.apply_random_esd(ww_layer, ww_layer.params)
+                return ww_layer.rand_evals
+            self.apply_esd(ww_layer, ww_layer.params)
+            return ww_layer.evals
         details = self.describe(model=self.model)
         layer_ids = details['layer_id'].to_numpy()
         layer_names = details['name'].to_numpy()
@@ -5942,13 +6028,21 @@ class WeightWatcher:
             
         return esd
 
-    def get_Weights(self, model=None, layer=None, params=None):
+    def get_Weights(self, model=None, layer=None, params=None,
+                    attention_blocks=False, attention_spectrum="squared",
+                    num_heads=None, num_kv_heads=None, attention_rotation=None):
         """Get the Weights for the layer, specified by id or name)"""
         
         if params is None: params = DEFAULT_PARAMS.copy()
         
         self.set_model_(model) 
         
+        if (attention_blocks or attention_spectrum != "squared"
+                or num_heads is not None or num_kv_heads is not None or attention_rotation is not None):
+            from .attention import lookup
+            ww_layer = lookup(self, layer, params, attention_blocks, attention_spectrum,
+                              num_heads, num_kv_heads, attention_rotation, full_product=True)
+            return [] if ww_layer is None else ww_layer.Wmats
         details = self.describe(model=self.model)
         layer_ids = details['layer_id'].to_numpy()
         layer_names = details['name'].to_numpy()
@@ -6041,7 +6135,10 @@ class WeightWatcher:
         ww_layer.add_column(METRICS.STABLE_RANK, stable_rank)
         ww_layer.add_column(METRICS.MATRIX_RANK, hard_rank)
         ww_layer.add_column(METRICS.MATRIX_ENTROPY, entropy)
-        for key, value in spectral_rank_metrics(evals).items():
+        # Energy weights always use squared singular values, even when the
+        # caller explicitly requested a fit in singular-value units.
+        gram = np.square(evals) if getattr(ww_layer, "spectrum_type", None) == "singular" else evals
+        for key, value in spectral_rank_metrics(gram).items():
             ww_layer.add_column(key, value)
 
         return ww_layer
@@ -6143,6 +6240,14 @@ class WeightWatcher:
         rf = ww_layer.rf
 
        # Initialize variables
+        if getattr(ww_layer, "is_synthetic", False):
+            if not random:
+                N = M = ww_layer.head_dim
+            if ww_layer.spectrum_type == "singular":
+                # MP edges always use Gram units, including randomized trap counts.
+                evals = np.square(evals)
+                if orig_evals is not None:
+                    orig_evals = np.square(orig_evals)
         num_spikes, sigma_mp, mp_softrank, bulk_min, bulk_max, Wscale = -1, -1, -1, -1, -1, -1
         
         try:

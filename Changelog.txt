@@ -6,6 +6,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.9.6] - Unreleased
+
+### Added
+
+- Opt-in [attention blocks](./README.md#attention-blocks) expose OV and QK products by head through `describe()`, `analyze()`, `get_Weights()` and `get_ESD()`. Products support grouped-query sharing, compact spectra, alignment diagnostics and orthogonal rotation controls. `get_summary()` excludes them by default.
+- Added loader, numerical and regression tests, including optional offline replays of the OpenSci pilot and wider VO study.
+
 ## [0.9.5] - Unreleased
 
 ### Changed

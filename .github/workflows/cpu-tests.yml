@@ -14,7 +14,7 @@ on:
       - 'tests/test_joint_*.py'
       - '.github/workflows/cpu-tests.yml'
   push:
-    branches: [master, feature/tpu-spectral-solvers, feature/silverstein-accelerated-erg]
+    branches: [master, feature/tpu-spectral-solvers, feature/silverstein-accelerated-erg, feature/attention-blocks-0.9.6]
   workflow_dispatch:
 
 permissions:
@@ -83,11 +83,13 @@ jobs:
           python -m pip install "pytest>=9,<10" numpy==1.26.4 scipy==1.13.1 "pandas<3" \
             "matplotlib<3.10" scikit-learn==1.5.2 powerlaw==1.5 -e .
       - name: Install legacy model dependencies
-        if: matrix.suite != 'unit'
+        if: matrix.suite != 'unit' || github.ref == 'refs/heads/feature/attention-blocks-0.9.6'
         run: |
           python -m pip install tensorflow-cpu==2.15.1 transformers==4.46.3 peft==0.13.2
       - name: Run CPU tests
         env:
+          WW_RUN_DOWNLOADS: ${{ github.ref == 'refs/heads/feature/attention-blocks-0.9.6' && '1' || '0' }}
+          HF_HUB_DISABLE_XET: ${{ github.ref == 'refs/heads/feature/attention-blocks-0.9.6' && '1' || '0' }}
           SELECT: ${{ matrix.select }}
         run: |
           python -c 'import torch; assert torch.version.cuda is None and not torch.cuda.is_available()'
@@ -96,6 +98,20 @@ jobs:
           else
             python -m pytest tests -v -ra --tb=short --durations=10 --junitxml=results.xml
           fi
+      - name: Verify all BERT and SmolLM2 download tests ran
+        if: always() && matrix.suite == 'unit' && github.ref == 'refs/heads/feature/attention-blocks-0.9.6'
+        run: |
+          python - <<'PY'
+          import xml.etree.ElementTree as ET
+          cases = ET.parse("results.xml").findall(".//testcase")
+          for key, expected in [("bert-disk", 18), ("bert-torch", 18), ("bert-keras", 18),
+                                ("test_attention_smollm2_grouped_query", 1),
+                                ("test_attention_two_shard_smollm2", 1)]:
+              chosen = [case for case in cases if key in case.get("name", "")]
+              passed = [t for t in chosen if all(t.find(tag) is None for tag in ("skipped", "error", "failure"))]
+              print(key, len(passed), "passed of", len(chosen), "collected")
+              assert len(passed) == len(chosen) == expected, key
+          PY
       - name: Preserve test results
         if: always()
         uses: actions/upload-artifact@v4

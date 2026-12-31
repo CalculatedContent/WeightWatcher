@@ -12,7 +12,7 @@ on:
       - 'tests/test_joint_*.py'
       - '.github/workflows/joint-fit-backends.yml'
   push:
-    branches: [master, feature/silverstein-accelerated-erg]
+    branches: [master, feature/silverstein-accelerated-erg, feature/attention-blocks-0.9.6]
   workflow_dispatch:
     inputs:
       hardware:

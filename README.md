@@ -63,9 +63,33 @@ print(watcher.get_summary(details))
 
 ### Attention blocks
 
-Pass `attention_blocks=True` to append two rows per query head. Ordinary layer
-analysis and the default WWFit estimator stay unchanged. To fit only the new
-rows with Slope-MP, select their IDs from the same model.
+With `attention_blocks=True`, each recognized block appears once in the
+order **Q, K, V, O**, then **OV, QK** for head 0, head 1 and so on. A block
+with eight query heads occupies 20 consecutive IDs before filtering. This
+order holds even when a checkpoint stores O first or splits the projections
+across files. Pass the whole checkpoint directory for a sharded model.
+
+WeightWatcher exposes packed QKV weights as three separate projection rows.
+Use `get_Weights()` to retrieve one matrix in (output, input) orientation.
+The original checkpoint stays intact. With the option off, the original
+packed layer and ordinary IDs are unchanged.
+
+- `is_attention` marks all rows of a recognized block. Its projections and
+  products share `attention_block_id` and `attention_block_name`. Other rows
+  have both flags set to false and no block assignment.
+- `is_synthetic` marks only the derived products. Projection rows record
+  `attention_projection` and `attention_source`. For packed QKV, three rows
+  refer to the same source key. Keras uses logical projection paths.
+- IDs are assigned before filtering. Filtered layers, norms and framework
+  containers can leave gaps. Regenerate IDs from `describe()` using the same
+  model, head settings, layer map and `start_ids` as `analyze()`. Earlier
+  catalogs and ordinary-only APIs such as `remove_traps()` use different IDs.
+  When combining checkpoints, retain checkpoint identity, full block name
+  and either projection role or query head and product type.
+- A sliding window reuses the same weights. It creates no extra block or
+  product rows. These weight products do not encode runtime masks.
+
+To fit only the product rows with Slope-MP, select their IDs from the catalog.
 
 ```python
 catalog = watcher.describe(attention_blocks=True)
@@ -135,6 +159,12 @@ if ids:
         pl_package="sharp_mp", pl_backend="cpu"
     )
 ```
+
+Run `WW_RUN_DOWNLOADS=1 python -m pytest tests/test_attention_download.py`
+to check a pinned SmolLM2 checkpoint with two safetensors files (538 MB).
+The test verifies both shard hashes and compares projections and products
+with direct tensor reads. The local tests in `tests/test_attention.py` also
+cover blocks with their Q, K, V and O weights split between shards.
 
 To repeat the offline regressions, set `WW_OPENSCI_ARCHIVE` to the path of
 `OpenSci_VO_QK_experiment.zip` for the learned and first-rotation checks or

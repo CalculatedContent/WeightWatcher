@@ -1,5 +1,5 @@
 """Read-only attention descriptors. Discovery reads shapes, never tensor payloads."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from functools import partial
 import json
 import os
@@ -16,6 +16,9 @@ class _Projection:
     key: str
     shape: tuple
     read: Callable
+    # The object exposed by KerasLayer.get_layer_iterator, including when
+    # several projections belong to one opaque native container.
+    keras_anchor: object = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -134,17 +137,24 @@ def _keras_mha_read(dense, output, rows, cols):
     # Built Keras MHA kernels are [in, heads, dim] or [heads, dim, out].
     kernel = dense.kernel
     if output:
+        if cols == slice(None):
+            data = _array(kernel[:, :, rows])
+            return data.reshape(-1, data.shape[2]).T
         return _array(kernel[cols.start // int(kernel.shape[1]), :, rows]).T
+    if rows == slice(None):
+        return _array(kernel[cols, :, :]).reshape(-1, int(kernel.shape[1]) * int(kernel.shape[2])).T
     return _array(kernel[cols, rows.start // int(kernel.shape[2]), :]).T
 
 
 def _keras_projections(model):
     seen = set()
 
-    def visit(layer, prefix, owner):
+    def visit(layer, prefix, owner, anchor, visible):
         if id(layer) in seen:
             return
         seen.add(id(layer))
+        if id(layer) in visible:
+            anchor = layer
         name = ".".join(filter(None, (prefix, layer.name)))
         if any(cls.__name__ == "MultiHeadAttention" for cls in type(layer).__mro__):
             for label, role in (("query", "q"), ("key", "k"), ("value", "v"), ("output", "o")):
@@ -158,17 +168,25 @@ def _keras_projections(model):
                 a, b, c = map(int, kernel.shape)
                 shape = (c, a * b) if role == "o" else (b * c, a)
                 key = f"{name}.{role}_proj.weight"
-                yield _Projection(key, shape, partial(_keras_mha_read, dense, role == "o")), layer
+                native = dense if id(dense) in visible else anchor
+                yield _Projection(key, shape, partial(_keras_mha_read, dense, role == "o"), native), layer
             return
         if hasattr(layer, "kernel") and len(layer.kernel.shape) == 2:
             key = name + ".weight"
             yield _Projection(key, tuple(reversed(layer.kernel.shape)),
-                              partial(_keras_dense_read, layer)), owner
-        for child in getattr(layer, "layers", ()):
-            yield from visit(child, name, layer)
+                              partial(_keras_dense_read, layer), anchor), owner
+        children = getattr(layer, "layers", None)
+        if children is None:
+            children = getattr(layer, "_layers", ())
+        for child in children:
+            yield from visit(child, name, layer, anchor, visible)
 
     for layer in model.layers:
-        yield from visit(layer, "", model)
+        # Match the legacy TF submodule traversal and Keras 3's top-level
+        # traversal without relying on names shared across nested models.
+        submodules = getattr(layer, "submodules", ())
+        visible = {id(child) for child in submodules} if submodules else {id(layer)}
+        yield from visit(layer, "", model, None, visible)
 
 
 _ALIASES = {
@@ -216,15 +234,34 @@ def _heads(sources, fields):
             return counts.pop()
 
 
-def _fused_read(fused, role, transposed, interleaved, rows, cols):
-    # Each read requests a single head. NeoX stores [head, QKV, d, width],
-    # while PyTorch MHA, GPT-2 and nanoGPT store [QKV, head, d, width].
-    if interleaved:
-        offset = 2 * rows.start + role * (rows.stop - rows.start)
-    else:
-        offset = role * min(fused.shape)
-    part = slice(offset + rows.start, offset + rows.stop)
+def _fused_read(fused, offset, height, transposed, rows, cols):
+    # PyTorch MHA, GPT-2 and nanoGPT store contiguous Q, K and V sections.
+    start, stop, step = rows.indices(height)
+    if step != 1:
+        raise ValueError("Expected a contiguous projection slice")
+    part = slice(offset + start, offset + stop)
     return fused.read(cols, part).T if transposed else fused.read(part, cols)
+
+
+def _neox_read(fused, role, height, dim, rows, cols):
+    # NeoX stores [head, QKV, dim, width]. Gather only this role's rows.
+    start, stop, step = rows.indices(height)
+    if step != 1 or start >= stop:
+        raise ValueError("Expected nonempty contiguous NeoX rows")
+    result = None
+    pos = start
+    while pos < stop:
+        head, within = divmod(pos, dim)
+        count = min(dim - within, stop - pos)
+        offset = (3 * head + role) * dim + within
+        part = fused.read(slice(offset, offset + count), cols)
+        if count == stop - start:
+            return part
+        if result is None:
+            result = np.empty((stop - start, part.shape[1]), dtype=part.dtype)
+        result[pos - start:pos - start + count] = part
+        pos += count
+    return result
 
 
 def _is_neox(name, owner, config):
@@ -249,18 +286,30 @@ def _block(name, index, parts, heads, kv_heads, owner, config):
         if interleaved and not _is_neox(name, owner, config):
             raise ValueError("ambiguous query_key_value packing without GPT-NeoX metadata")
         # nanoGPT uses Linear. GPT-2 Conv1D stores both matrices transposed.
-        n, m = fused.shape
-        transposed = n < m and fused.key.lower().endswith("c_attn.weight")
-        packed, width = (m, n) if transposed else (n, m)
-        if packed != 3 * width or kv_heads != heads:
+        orientations = (False, True) if fused.key.lower().endswith("c_attn.weight") else (False,)
+        layouts = []
+        for transposed in orientations:
+            packed, width = fused.shape[::-1] if transposed else fused.shape
+            out, qwidth = o.shape[::-1] if transposed else o.shape
+            dim, remainder = divmod(qwidth, heads)
+            kvwidth = kv_heads * dim
+            if width == out and dim and not remainder and packed == qwidth + 2 * kvwidth:
+                layouts.append((transposed, width, qwidth, kvwidth, dim))
+        if len(layouts) != 1 or (interleaved and kv_heads != heads):
             raise ValueError("unsupported fused QKV layout")
-        q, k, v = (_Projection(fused.key, (width, width),
-                               partial(_fused_read, fused, i, transposed, interleaved))
-                   for i in range(3))
+        transposed, width, qwidth, kvwidth, dim = layouts[0]
+        projections = []
+        offset = 0
+        for role, height in enumerate((qwidth, kvwidth, kvwidth)):
+            read = (partial(_neox_read, fused, role, height, dim) if interleaved else
+                    partial(_fused_read, fused, offset, height, transposed))
+            projections.append(_Projection(fused.key, (height, width), read, fused.keras_anchor))
+            offset += height
+        q, k, v = projections
         if transposed:
             original = o
             o = _Projection(original.key, original.shape[::-1],
-                            lambda rows, cols: original.read(cols, rows).T)
+                            lambda rows, cols: original.read(cols, rows).T, original.keras_anchor)
     else:
         if set(parts) != set("QKVO"):
             raise ValueError("incomplete projections")
@@ -270,9 +319,28 @@ def _block(name, index, parts, heads, kv_heads, owner, config):
     if (not width or remainder or not dim or k.shape != (kv_heads * dim, width)
             or v.shape != k.shape or o.shape != (width, qwidth)):
         raise ValueError("inconsistent projection shapes")
-    numbers = re.findall(r"(?:^|\.)(\d+)(?=\.|$)", name)
-    return Block(name or "attention", int(numbers[-1]) if numbers else index,
+    return Block(name or "attention", _block_number(name, index),
                  width, heads, kv_heads, dim, (q, k, v, o))
+
+
+def _block_number(name, fallback):
+    numbers = re.findall(r"(?:^|\.)(\d+)(?=\.|$)", name)
+    return int(numbers[-1]) if numbers else fallback
+
+
+def _unique_ids(blocks):
+    # Encoder and decoder blocks can share a layer number. Reserve explicit
+    # numbers before assigning discovery-order fallbacks and resolving ties.
+    first = {}
+    for i, block in enumerate(blocks):
+        if _block_number(block.name, None) is not None:
+            first.setdefault(block.block_id, i)
+    next_id = max((b.block_id for b in blocks), default=-1) + 1
+    for i, block in enumerate(blocks):
+        if first.setdefault(block.block_id, i) != i:
+            blocks[i] = replace(block, block_id=next_id)
+            next_id += 1
+    return blocks
 
 
 def discover(model, num_heads=None, num_kv_heads=None):
@@ -321,10 +389,16 @@ def discover(model, num_heads=None, num_kv_heads=None):
                                                  "_num_heads", "n_heads"))
             kv = num_kv_heads or _heads(sources, ("num_key_value_heads", "num_kv_heads",
                                                   "n_kv_heads"))
-            blocks.append(_block(name, len(blocks), groups[name], heads,
-                                 heads if kv is None else kv, owners[name], config))
+            block = _block(name, len(blocks), groups[name], heads,
+                           heads if kv is None else kv, owners[name], config)
+            # The fallback name for a bare root must not shadow a real
+            # child named "attention", including in generated head names.
+            if not name:
+                while block.name in groups:
+                    block = replace(block, name="<root>." + block.name)
+            blocks.append(block)
         except ValueError as exc:
             warnings.warn(f"Skipping attention block {name}: {exc}", stacklevel=2)
     if not groups:
         warnings.warn("No recognized attention projections found", stacklevel=2)
-    return blocks
+    return _unique_ids(blocks)

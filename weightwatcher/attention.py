@@ -1,11 +1,12 @@
 """Read-only synthetic attention layers for WeightWatcher."""
 import os
+from itertools import count
 from numbers import Integral
 from pathlib import Path
 
 import numpy as np
 
-from .attention_sources import _disk_projections, _files, discover
+from .attention_sources import Block, _disk_projections, _files, discover
 from .constants import DEFAULT_PARAMS, FRAMEWORK, LAYER_TYPE, MAX_EVALS, MIN_EVALS, MAX_N
 from .weightwatcher import FrameworkLayer, PyStateDictDir, WWLayer, WWLayerIterator
 
@@ -67,6 +68,17 @@ def _alignment(left, right):
             n * dot / (np.trace(a) * np.trace(b)), top)
 
 
+def _mark(layer, block=None, *, synthetic=False, role=None, source=None):
+    """Keep provenance on each row even if its neighbors were filtered out."""
+    layer.add_column("is_attention", block is not None)
+    layer.add_column("is_synthetic", synthetic)
+    layer.add_column("attention_block_id", block.block_id if block else None)
+    layer.add_column("attention_block_name", block.name if block else None)
+    layer.add_column("attention_projection", role)
+    layer.add_column("attention_source", source)
+    return layer
+
+
 class WWSyntheticLayer(WWLayer):
     """Expose a full product for weights/shuffling and a compact core for its ESD."""
 
@@ -78,9 +90,7 @@ class WWSyntheticLayer(WWLayer):
         self.N = self.M = self.num_components = block.width
         self.has_weights = True
         self.head_dim = min(block.width, block.head_dim)
-        self.add_column("is_synthetic", True)
-        self.add_column("attention_block_id", block.block_id)
-        self.add_column("attention_block_name", block.name)
+        _mark(self, block, synthetic=True)
         self.add_column("attention_head_id", head)
         self.add_column("attention_kv_head_id", head // (block.num_heads // block.num_kv_heads))
         self.add_column("attention_pair", pair)
@@ -113,12 +123,13 @@ class WWSyntheticLayer(WWLayer):
             self.set_weight_matrices(self.weights)
 
 
-class _DiskMatrix(FrameworkLayer):
-    """Lazy 2-D checkpoint weight for the ordinary pass in attention mode."""
-    def __init__(self, projection, layer_id):
-        name = projection.key.removesuffix(".weight")
+class _ProjectionLayer(FrameworkLayer):
+    """Lazy native matrix, including a slice of a packed attention weight."""
+
+    def __init__(self, projection, layer_id, framework, name=None):
+        name = name or projection.key.removesuffix(".weight")
         super().__init__(name, layer_id, name, longname=name, lazy=True,
-                         the_type=LAYER_TYPE.DENSE, framework=FRAMEWORK.PYSTATEDICT)
+                         the_type=LAYER_TYPE.DENSE, framework=framework)
         self.projection = projection
         self.M, self.N = sorted(projection.shape)
         self.rf = 1
@@ -128,8 +139,21 @@ class _DiskMatrix(FrameworkLayer):
         return True, self.projection.read(slice(None), slice(None)), False, None
 
 
+def _disk_slots(path, layer_map):
+    """Use the checkpoint order for ordinary layers and the first sight of each block."""
+    projections = [p for p, _ in _disk_projections(_files(path))]
+    if path.is_dir() and layer_map is None:
+        layer_map = PyStateDictDir.get_layer_map(str(path / "model*safetensors"))
+    if layer_map:
+        by_key = {p.key: p for p in projections}
+        keys = (key if key in by_key else key + ".weight" for key in layer_map)
+        projections = [by_key[key] for key in keys if key in by_key]
+    for p in projections:
+        yield p.key, p
+
+
 class WWAttentionBlockIterator(WWLayerIterator):
-    """Keep the existing layer loop and append two products per query head."""
+    """Emit each complete block once, with its products before the next layer."""
 
     def __init__(self, model, framework, params, filters=(), layer_map=None):
         self.blocks = discover(model, params.get("num_heads"), params.get("num_kv_heads"))
@@ -138,45 +162,75 @@ class WWAttentionBlockIterator(WWLayerIterator):
         super().__init__(model, framework, params=params, filters=filters, layer_map=layer_map)
 
     def model_iter_(self, model, start_id=0, layer_map=None):
-        self.next_id = start_id
-        if isinstance(model, (str, os.PathLike)):
-            # Preserve checkpoint order, including unused IDs for norm weights.
-            path = Path(model)
-            projections = [p for p, _ in _disk_projections(_files(path))
-                           if p.key.endswith(".weight")]
-            if path.is_dir() and layer_map is None:
-                layer_map = PyStateDictDir.get_layer_map(str(path / "model*safetensors"))
-            if layer_map:
-                # A custom map can use layer names in place of tensor keys.
-                by_key = {p.key: p for p in projections}
-                if not any(key.endswith(".weight") for key in layer_map):
-                    layer_map = [key + ".weight" for key in layer_map]
-                projections = [by_key[key] for key in layer_map if key in by_key]
-            for p in projections:
-                if len(p.shape) == 2 and p.shape[0] >= 2:
-                    yield _DiskMatrix(p, self.next_id)
-                self.next_id += 1
-            return
-        for layer in super().model_iter_(model, start_id, layer_map):
-            self.next_id = max(self.next_id, layer.layer_id + 1)
-            yield layer
+        # Match by full checkpoint key or the actual module. Short names recur
+        # in every transformer block. A single Keras container can own several.
+        disk = isinstance(model, (str, os.PathLike))
+        anchors = {}
+        for block in self.blocks:
+            for p in block.projections:
+                if disk:
+                    key = p.key
+                elif self.framework == FRAMEWORK.KERAS:
+                    key = id(p.keras_anchor)
+                else:
+                    key = id(model.get_submodule(p.key.rpartition(".")[0]))
+                anchors.setdefault(key, {})[block.block_id] = block
+
+        if disk:
+            slots = _disk_slots(Path(model), layer_map)
+        else:
+            native = super().model_iter_(model, start_id, layer_map)
+            slots = ((id(layer.layer), layer) for layer in native)
+
+        emitted = set()
+        self.ids = count(start_id)
+        for key, source in slots:
+            if key in anchors:
+                for block in anchors[key].values():
+                    if block.block_id not in emitted:
+                        emitted.add(block.block_id)
+                        yield block
+                continue
+            if disk:
+                if not key.endswith(".weight"):
+                    continue
+                # Preserve reserved IDs for norms and other non-matrix tensors.
+                layer_id = next(self.ids)
+                if len(source.shape) == 2 and source.shape[0] >= 2:
+                    yield _ProjectionLayer(source, layer_id, FRAMEWORK.PYSTATEDICT)
+            else:
+                source.layer_id = next(self.ids)
+                source.plot_id = str(source.layer_id)
+                yield source
 
     def make_layer_iter_(self):
-        for layer in self.ww_layer_iter_():
-            layer.add_column("is_synthetic", False)
-            yield layer
-        for block in self.blocks:
-            for head in range(block.num_heads):
-                for pair in ("OV", "QK"):
-                    layer = WWSyntheticLayer(block, head, pair, self.next_id,
-                                             self.framework, self.params)
-                    self.next_id += 1
-                    if self.apply_filters(layer):
-                        continue
-                    lo, hi = self.params[MIN_EVALS], self.params[MAX_EVALS]
-                    if ((lo and layer.head_dim < lo) or (hi and hi > 0 and layer.head_dim > hi)
-                            or (self.params[MAX_N] and layer.N > self.params[MAX_N])):
-                        continue
-                    if not self.params.get("attention_metadata"):
-                        layer.materialize(block)
-                    yield layer
+        for source in self.model_iter:
+            if isinstance(source, Block):
+                yield from self._block_layers(source)
+            else:
+                for layer in self.ww_layer_iter_((source,)):
+                    yield _mark(layer)
+
+    def _block_layers(self, block):
+        # Reserve every ID before applying name, ID or size filters. Discovery
+        # has already resolved the four projections across any shard boundaries.
+        fused = block.projections[0].key == block.projections[1].key
+        for role, p in zip("QKVO", block.projections):
+            name = f"{block.name}.{role.lower()}_proj" if fused and role != "O" else None
+            native = _ProjectionLayer(p, next(self.ids), self.framework, name)
+            for layer in self.ww_layer_iter_((native,)):
+                yield _mark(layer, block, role=role, source=p.key)
+
+        lo, hi = self.params[MIN_EVALS], self.params[MAX_EVALS]
+        for head in range(block.num_heads):
+            for pair in ("OV", "QK"):
+                layer = WWSyntheticLayer(block, head, pair, next(self.ids),
+                                         self.framework, self.params)
+                if self.apply_filters(layer):
+                    continue
+                if ((lo and layer.head_dim < lo) or (hi and hi > 0 and layer.head_dim > hi)
+                        or (self.params[MAX_N] and layer.N > self.params[MAX_N])):
+                    continue
+                if not self.params.get("attention_metadata"):
+                    layer.materialize(block)
+                yield layer

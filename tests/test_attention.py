@@ -26,7 +26,7 @@ def _matrices(blocks=2, width=32):
     return (rng.normal(size=(blocks, 4, width, width)) / np.sqrt(width)).astype("float32")
 
 
-def _safetensors(directory, matrices, heads=2, omit=None):
+def _safetensors(directory, matrices, heads=2, omit=None, readout=None):
     """Put O and K in a different shard from V and Q, out of model order."""
     index = {}
     for n, roles in enumerate(("ok", "vq"), 1):
@@ -38,6 +38,9 @@ def _safetensors(directory, matrices, heads=2, omit=None):
                     key = f"model.layers.{b}.self_attn.{role}_proj.weight"
                     tensors[key] = weights["qkvo".index(role)]
                     index[key] = filename
+        if n == 2 and readout is not None:
+            tensors["lm_head.weight"] = readout
+            index["lm_head.weight"] = filename
         save_file(tensors, directory / filename)
     (directory / "model.safetensors.index.json").write_text(json.dumps({"weight_map": index}))
     (directory / "config.json").write_text(json.dumps({
@@ -193,6 +196,110 @@ def test_attention_multiple_blocks(case, catalog):
         (b, h, role) for b in range(len(case.matrices)) for h in range(case.heads)
         for role in ("QK", "OV")
     }
+
+
+def _assert_block_order(frame, groups, readout=None):
+    """Each group specifies the first ID, block name, native names and source keys."""
+    assert frame.is_attention.dtype == frame.is_synthetic.dtype == bool
+    expected = []
+    for block, (first, prefix, names, sources) in enumerate(groups):
+        expected.extend(enumerate(names, first))
+        expected.extend((first + 4 + 2*h + j, f"{prefix}.head.{h}.{pair}")
+                        for h in range(2) for j, pair in enumerate(("OV", "QK")))
+        group = frame.loc[frame.attention_block_id.eq(block)]
+        assert group.is_attention.all()
+        assert group.attention_block_name.tolist() == [prefix] * 8
+        assert group.is_synthetic.tolist() == [False] * 4 + [True] * 4
+        native = group.iloc[:4]
+        assert native.attention_projection.tolist() == list("QKVO")
+        assert native.attention_source.tolist() == sources
+        products = group.iloc[4:]
+        assert list(zip(products.attention_head_id, products.attention_pair)) == [
+            (0, "OV"), (0, "QK"), (1, "OV"), (1, "QK")]
+    if readout is not None:
+        expected.append((readout, "lm_head"))
+        last = frame.iloc[-1]
+        assert not last.is_attention and not last.is_synthetic
+        assert pd.isna(last.attention_block_id) and pd.isna(last.attention_projection)
+    assert list(zip(frame.layer_id, frame.name)) == expected
+    return expected
+
+
+@pytest.mark.parametrize("start", [0, 1], ids=["sharded-index", "custom-layer-map"])
+def test_attention_sharded_block_order(tmp_path, start):
+    from weightwatcher.constants import START_IDS
+
+    matrices = _matrices()
+    model = _safetensors(tmp_path, matrices, readout=np.eye(32, dtype="float32"))
+    prefixes = [f"model.layers.{b}.self_attn" for b in range(2)]
+    if start:
+        # Override the shard index, still alternating between blocks.
+        keys = [f"{p}.{r}_proj.weight" for r in "qovk" for p in prefixes]
+        (tmp_path / "model.layer_map").write_text("\n".join(keys + ["lm_head.weight"]))
+
+    groups = []
+    for b, prefix in enumerate(prefixes):
+        names = [f"{prefix}.{r}_proj" for r in "qkvo"]
+        groups.append((start + 8*b, prefix, names, [name + ".weight" for name in names]))
+    watcher = ww.WeightWatcher(model=model)
+    opts = dict(attention_blocks=True, start_ids=start, min_evals=1)
+    for frame in (watcher.describe(**opts), watcher.analyze(**opts, pl_package=None)):
+        ordered = _assert_block_order(frame, groups, readout=start + 16)
+
+    # Filtering must preserve assigned IDs, including intervening native and readout rows.
+    for keep in ([5, 8, 15, 16], [4, 5, 6, 7, 12, 13, 14, 15]):
+        selected = watcher.analyze(**opts, layers=[start + i for i in keep], pl_package=None)
+        assert list(zip(selected.layer_id, selected.name)) == [ordered[i] for i in keep]
+        assert selected.is_synthetic.tolist() == [".head." in ordered[i][1] for i in keep]
+        assert selected.is_attention.tolist() == [i != 16 for i in keep]
+    native = watcher.describe(attention_blocks=True, start_ids=start, min_evals=17)
+    assert list(zip(native.layer_id, native.name)) == [row for row in ordered if ".head." not in row[1]]
+
+    q, k, v, o = matrices[1]
+    for i, target in ((8, q), (14, o[:, 16:] @ v[16:]), (15, q[16:].T @ k[16:])):
+        for key in ordered[i]:
+            weights = watcher.get_Weights(layer=key, attention_blocks=True, start_ids=start)
+            assert_allclose(weights[0], target, rtol=3e-5, atol=3e-6)
+        # Existing callers using the parameter dictionary keep the same IDs.
+        old_api = watcher.get_Weights(layer=start + i, attention_blocks=True, params={START_IDS: start})
+        assert_allclose(old_api[0], target, rtol=3e-5, atol=3e-6)
+    esd = watcher.get_ESD(layer=start + 8, attention_blocks=True, start_ids=start)
+    assert_allclose(esd[::-1], np.linalg.svd(q.astype(float), compute_uv=False)**2, rtol=1e-5)
+
+
+def test_attention_torch_block_order():
+    matrices = _matrices()
+    watcher = ww.WeightWatcher(model=_nanogpt(matrices, heads=2))
+    groups = []
+    for block, first in enumerate((4, 14)):
+        # PyTorch reserves IDs for the block and attention container modules.
+        prefix = f"blocks.{block}.attn"
+        names = [f"{prefix}.{r}_proj" for r in "qkv"] + [f"{prefix}.c_proj"]
+        sources = [f"{prefix}.c_attn.weight"] * 3 + [f"{prefix}.c_proj.weight"]
+        groups.append((first, prefix, names, sources))
+    opts = dict(attention_blocks=True, min_evals=1)
+    for frame in (watcher.describe(**opts), watcher.analyze(**opts, pl_package=None)):
+        _assert_block_order(frame, groups)
+    for i, matrix in enumerate(matrices[1], 14):
+        assert_allclose(watcher.get_Weights(layer=i, attention_blocks=True)[0], matrix)
+    original = watcher.describe(min_evals=1)
+    assert list(zip(original.layer_id, original.name)) == [
+        (4, "c_attn"), (5, "c_proj"), (8, "c_attn"), (9, "c_proj")]
+
+
+def test_attention_keras_block_order():
+    matrices = _matrices()
+    watcher = ww.WeightWatcher(model=_keras(matrices, 2))
+    frame = watcher.describe(attention_blocks=True, min_evals=1)
+    groups = []
+    for b in range(2):
+        prefix = f"attention_{b}"
+        names = [f"{prefix}.{r}_proj" for r in "qkvo"]
+        first = int(frame.loc[frame.attention_block_id.eq(b), "layer_id"].iloc[0])
+        groups.append((first, prefix, names, [name + ".weight" for name in names]))
+    # The Dense readout remains an ordinary layer.
+    assert not frame.iloc[-1].is_attention and not frame.iloc[-1].is_synthetic
+    _assert_block_order(frame.iloc[:-1], groups)
 
 
 def test_attention_describe_synthetic_layers(case, catalog):
@@ -351,13 +458,23 @@ def test_attention_erg_gap(case, watcher, catalog, spectrum, power):
     assert row.ERG_gap == rank - row.num_pl_spikes
 
 
-def test_attention_override_preserves_ordinary_spectra(watcher):
-    baseline = watcher.analyze(min_evals=1, pl_package=None)
-    data = watcher.analyze(attention_blocks=True, attention_spectrum="singular",
-                           min_evals=1, pl_package=None)
-    rows = data.loc[~data.is_synthetic.eq(True)]
-    assert list(rows.name) == list(baseline.name)
-    assert_allclose(rows.lambda_max.astype(float), baseline.lambda_max.astype(float), rtol=1.e-5)
+def test_attention_override_preserves_ordinary_spectra(case, watcher):
+    # Compare identical projection layouts. In attention mode a fused QKV is
+    # exposed as three matrices, while ordinary analysis keeps the fused matrix.
+    opts = dict(attention_blocks=True, min_evals=1, pl_package=None)
+    baseline = watcher.analyze(**opts)
+    data = watcher.analyze(**opts, attention_spectrum="singular")
+    native = data.loc[~data.is_synthetic]
+    reference = baseline.loc[~baseline.is_synthetic]
+    assert list(zip(native.layer_id, native.name)) == list(zip(reference.layer_id, reference.name))
+    assert_allclose(native.lambda_max.astype(float), reference.lambda_max.astype(float), rtol=1.e-5)
+
+    # Native projections stay in squared units even with a singular product spectrum.
+    projections = native.loc[native.is_attention]
+    assert len(projections) == 4 * len(case.matrices)
+    for row in projections.itertuples():
+        matrix = case.matrices[int(row.attention_block_id), "QKVO".index(row.attention_projection)]
+        assert_allclose(row.lambda_max, np.linalg.svd(matrix, compute_uv=False)[0] ** 2, rtol=1.e-4)
 
 
 def test_compact_fit_and_energy(tmp_path, monkeypatch):
@@ -480,3 +597,52 @@ def test_attention_rotation_rejects_invalid_controls(tmp_path, bad):
     key = _target(watcher.describe(attention_blocks=True))["name"]
     with pytest.raises(ValueError, match="attention_rotation"):
         watcher.get_ESD(layer=key, attention_blocks=True, attention_rotation=bad)
+
+
+def test_attention_same_layer_number_and_hyphens(tmp_path):
+    """A depth index can occur in both encoder and decoder paths."""
+    weights = {}
+    for label, matrices in zip(("encoder-stack", "decoder-stack"), _matrices()):
+        for role, w in zip("qkvo", matrices):
+            weights[f"{label}.layers.2.attn.{role}_proj.weight"] = w
+    save_file(weights, tmp_path / "model.safetensors")
+    watcher = ww.WeightWatcher(model=str(tmp_path))
+    opts = dict(attention_blocks=True, num_heads=2, min_evals=1)
+    frame = watcher.describe(**opts)
+    assert frame.attention_block_id.nunique() == 2
+    for label in ("encoder-stack", "decoder-stack"):
+        name = f"{label}.layers.2.attn"
+        block = frame[frame.attention_block_name == name]
+        assert len(block) == 8 and block.attention_block_id.nunique() == 1
+        keep = [f"{name}.k_proj", f"{name}.head.0.QK"]
+        selected = watcher.analyze(**opts, layers=keep, pl_package=None)
+        assert selected.name.tolist() == keep
+        assert selected.attention_block_id.eq(block.attention_block_id.iloc[0]).all()
+        assert selected.layer_id.tolist() == block.layer_id.iloc[[1, 5]].tolist()
+
+
+def test_attention_rank_units(tmp_path):
+    """Changing fit units leaves the actual matrix ranks and entropy unchanged."""
+    watcher = ww.WeightWatcher(model=_safetensors(tmp_path, _matrices(1)))
+    opts = dict(attention_blocks=True, min_evals=1, pl_package=None)
+    squared = watcher.analyze(**opts)
+    singular = watcher.analyze(**opts, attention_spectrum="singular")
+    for column in ("stable_rank", "matrix_rank", "entropy", "energy_effective_rank"):
+        assert_allclose(singular[column], squared[column], rtol=1.e-10)
+
+
+def test_bare_root_does_not_hide_child_attention(tmp_path):
+    tensors = {}
+    for prefix, matrices in zip(("", "attention."), _matrices()):
+        for role, matrix in zip("qkvo", matrices):
+            tensors[f"{prefix}{role}_proj.weight"] = matrix
+    save_file(tensors, tmp_path / "model.safetensors")
+    watcher = ww.WeightWatcher(model=str(tmp_path))
+    opts = dict(attention_blocks=True, num_heads=2, min_evals=1)
+    catalog = watcher.describe(**opts)
+    assert len(catalog) == 16 and catalog.name.is_unique
+    assert catalog.attention_block_name.nunique() == 2
+    assert sorted(catalog.groupby("attention_block_id").size()) == [8, 8]
+    selected = watcher.analyze(**opts, layers=catalog[catalog.is_synthetic].layer_id.tolist(),
+                               pl_package=None)
+    assert selected.name.tolist() == catalog[catalog.is_synthetic].name.tolist()

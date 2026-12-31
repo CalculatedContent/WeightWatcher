@@ -1712,7 +1712,7 @@ class WWLayerIterator(ModelIterator):
         if self.filter_names is not None and len(self.filter_names) > 0:
             
             # can either remove 1 or names or keep 1 or names, not both
-            bool_list = ["-" in x for x in self.filter_names]
+            bool_list = [x.startswith("-") for x in self.filter_names]
             
 
             if not any(bool_list):
@@ -1738,10 +1738,10 @@ class WWLayerIterator(ModelIterator):
     
     
     
-    def ww_layer_iter_(self):
-        """Create a generator for iterating over ww_layers"""
+    def ww_layer_iter_(self, model_iter=None):
+        """Wrap and filter native layers from the model or a group of its layers."""
         
-        for curr_layer in self.model_iter:
+        for curr_layer in (self.model_iter if model_iter is None else model_iter):
             
             is_skipped = True
             is_supported = False
@@ -3614,7 +3614,9 @@ class WeightWatcher:
         """
         Analyze the weight matrices of a model.
 
-        attention_blocks=True appends OV and QK products for each recognized head.
+        attention_blocks=True exposes separate Q, K, V, O matrices, then OV and QK
+        per head. is_attention marks the block and is_synthetic marks products.
+        Block names and IDs are shared. Layer IDs are assigned before filtering.
         attention_spectrum selects "squared" (default) or experimental "singular"
         units for those rows only. num_heads and num_kv_heads override metadata.
         attention_rotation optionally inserts an orthogonal matrix between the
@@ -5015,12 +5017,10 @@ class WeightWatcher:
                 attention_blocks=False, attention_spectrum="squared",
                 num_heads=None, num_kv_heads=None, attention_rotation=None):
         """
-        Same as analyze() , but does not run the ESD or Power law fits
-        
-        BUT min_evals default here is 0, not DEFAULT_MIN_EVALS = 50
-        Not great...we need to fix
-        
-        
+        Like analyze(), without computing spectra or power-law fits.
+        With attention_blocks=True, obtain the IDs for the same model and
+        options here before selecting projection or per-head product rows.
+        Match the size thresholds used for analysis when selecting rows.
         """
 
         self.set_model_(model, base_model)    
@@ -5972,10 +5972,12 @@ class WeightWatcher:
     
     def get_ESD(self, model=None, layer=None, random=False, params=None,
                     attention_blocks=False, attention_spectrum="squared",
-                    num_heads=None, num_kv_heads=None, attention_rotation=None):
+                    num_heads=None, num_kv_heads=None, attention_rotation=None, start_ids=None):
         """Get the ESD (empirical spectral density) for the layer, specified by id or name)"""
         
         if params is None: params = DEFAULT_PARAMS.copy()
+        if start_ids is not None:
+            params = {**params, START_IDS: start_ids}
         
         self.set_model_(model)          
         
@@ -5991,7 +5993,7 @@ class WeightWatcher:
                 return ww_layer.rand_evals
             self.apply_esd(ww_layer, ww_layer.params)
             return ww_layer.evals
-        details = self.describe(model=self.model)
+        details = self.describe(model=self.model, start_ids=params.get(START_IDS, DEFAULT_START_ID))
         layer_ids = details['layer_id'].to_numpy()
         layer_names = details['name'].to_numpy()
         
@@ -6030,10 +6032,12 @@ class WeightWatcher:
 
     def get_Weights(self, model=None, layer=None, params=None,
                     attention_blocks=False, attention_spectrum="squared",
-                    num_heads=None, num_kv_heads=None, attention_rotation=None):
+                    num_heads=None, num_kv_heads=None, attention_rotation=None, start_ids=None):
         """Get the Weights for the layer, specified by id or name)"""
         
         if params is None: params = DEFAULT_PARAMS.copy()
+        if start_ids is not None:
+            params = {**params, START_IDS: start_ids}
         
         self.set_model_(model) 
         
@@ -6043,7 +6047,7 @@ class WeightWatcher:
             ww_layer = lookup(self, layer, params, attention_blocks, attention_spectrum,
                               num_heads, num_kv_heads, attention_rotation, full_product=True)
             return [] if ww_layer is None else ww_layer.Wmats
-        details = self.describe(model=self.model)
+        details = self.describe(model=self.model, start_ids=params.get(START_IDS, DEFAULT_START_ID))
         layer_ids = details['layer_id'].to_numpy()
         layer_names = details['name'].to_numpy()
              
@@ -6118,15 +6122,20 @@ class WeightWatcher:
         norm = np.sum(evals)
         spectral_norm = np.max(evals)
         N = ww_layer.N
-        hard_rank = matrix_rank(np.sqrt(evals), N)
+        # Fitting in singular units changes the fit scale, but matrix ranks
+        # and entropy always use the actual singular values and their energy.
+        singular = getattr(ww_layer, "spectrum_type", None) == "singular"
+        sv = evals if singular else np.sqrt(evals)
+        gram = np.square(evals) if singular else evals
+        hard_rank = matrix_rank(sv, N)
         if spectral_norm == 0:
             # A zero matrix has no log scale or normalized spectrum.
             log_norm = log_spectral_norm = stable_rank = entropy = np.nan
         else:
             log_norm = np.log10(norm)
             log_spectral_norm = np.log10(spectral_norm)
-            stable_rank = norm / spectral_norm
-            entropy = matrix_entropy(np.sqrt(evals), N)
+            stable_rank = np.sum(gram) / np.max(gram) if singular else norm / spectral_norm
+            entropy = matrix_entropy(sv, N)
         
         ww_layer.add_column(METRICS.NORM, norm)
         ww_layer.add_column(METRICS.LOG_NORM, log_norm)
@@ -6135,9 +6144,6 @@ class WeightWatcher:
         ww_layer.add_column(METRICS.STABLE_RANK, stable_rank)
         ww_layer.add_column(METRICS.MATRIX_RANK, hard_rank)
         ww_layer.add_column(METRICS.MATRIX_ENTROPY, entropy)
-        # Energy weights always use squared singular values, even when the
-        # caller explicitly requested a fit in singular-value units.
-        gram = np.square(evals) if getattr(ww_layer, "spectrum_type", None) == "singular" else evals
         for key, value in spectral_rank_metrics(gram).items():
             ww_layer.add_column(key, value)
 

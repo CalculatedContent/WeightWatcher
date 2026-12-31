@@ -565,7 +565,7 @@ class Test_KerasH5FileLayers(Test_KerasLayers):
         
         print(f"using self.weights_dir as model = {self.model}")
         self.assertTrue(os.path.isdir(self.model))
-        self.assertEquals(self.model_dir, self.model)
+        self.assertEqual(self.model_dir, self.model)
 
         num_files = len(glob.glob(f"{self.model}/*h5"))
         self.assertTrue(num_files == 1)
@@ -969,7 +969,7 @@ class Test_PyTorchBins_Extractor(Test_Base):
             torch.save(model, state_dict_filename)
             
             
-            config = ww.WeightWatcher.extract_pytorch_bins(model_dir=model_dir, model_name=model_name, format=MODEL_FILE_FORMATS.PYTORCH)
+            config = ww.WeightWatcher.extract_pytorch_bins(model_dir=model_dir, tmp_dir=TEST_TMP_DIR, model_name=model_name, format=MODEL_FILE_FORMATS.PYTORCH)
             print(config)
             self.assertIsNotNone(config['weights_dir'])
             weights_dir = config['weights_dir']
@@ -1106,7 +1106,7 @@ class Test_WWFlatFiles(Test_Base):
         
         print(f"using self.weights_dir as model = {self.model}")
         self.assertTrue(os.path.isdir(self.model))
-        self.assertEquals(self.weights_dir, self.model)
+        self.assertEqual(self.weights_dir, self.model)
 
         num_files = len(glob.glob(f"{self.model}/*"))
         self.assertTrue(num_files > 0)
@@ -1145,7 +1145,7 @@ class Test_WWFlatFiles(Test_Base):
             
             if format==WW_FLATFILES:
                 print("analyzing WW_FLATFILES") 
-                config = ww.WeightWatcher.extract_pytorch_bins(model_dir=model_dir, model_name=model_name)
+                config = ww.WeightWatcher.extract_pytorch_bins(model_dir=model_dir, tmp_dir=TEST_TMP_DIR, model_name=model_name)
                 weights_dir = config['weights_dir']
                 print(config)
             elif format==PYTORCH:
@@ -1268,7 +1268,7 @@ class Test_WWFlatFiles(Test_Base):
             num_layers += 1 
             
         expected_num_layers = 21
-        self.assertEquals(expected_num_layers, num_layers)
+        self.assertEqual(expected_num_layers, num_layers)
         
         return
     
@@ -1554,7 +1554,7 @@ class Test_SafeTensorsDir(Test_WWFlatFiles):
             
         expected_num_keys = 122
         actual_num_keys = len(state_dict)
-        self.assertEquals(expected_num_keys, actual_num_keys)
+        self.assertEqual(expected_num_keys, actual_num_keys)
         
         return
     
@@ -1583,7 +1583,7 @@ class Test_SafeTensorsDir(Test_WWFlatFiles):
         
         expected_num_keys = 122
         actual_num_keys = len(state_dict)
-        self.assertEquals(expected_num_keys, actual_num_keys)
+        self.assertEqual(expected_num_keys, actual_num_keys)
         
         return
     
@@ -2332,7 +2332,7 @@ class Test_BaseModel(Test_Base):
         self.assertEqual(self.watcher.base_model, self.base_model)
 
         self.assertIsNotNone(details)
-        self.assertEquals(len(details), 10)
+        self.assertEqual(len(details), 10)
 
         print(details)
 
@@ -2347,10 +2347,10 @@ class Test_BaseModel(Test_Base):
         self.assertEqual(self.watcher.base_model, self.base_model)
 
         self.assertIsNotNone(details)
-        self.assertEquals(len(details), 1)
+        self.assertEqual(len(details), 1)
         
         # all zeros
-        self.assertEquals(details.weak_rank_loss.values[0], 128)
+        self.assertEqual(details.weak_rank_loss.values[0], 128)
         
         
     def test_base_model_not_in_analyze(self):   
@@ -2359,11 +2359,11 @@ class Test_BaseModel(Test_Base):
         details = self.watcher.analyze(layers=[8], pl_package=WW_POWERLAW)
 
         self.assertIsNotNone(details)
-        self.assertEquals(len(details), 1)
+        self.assertEqual(len(details), 1)
         
         # all zeros
         print(details)
-        self.assertEquals(details.weak_rank_loss.values[0], 128)
+        self.assertEqual(details.weak_rank_loss.values[0], 128)
         
         
         
@@ -2510,7 +2510,7 @@ class Test_DeltaLayerIterator(Test_Base):
         for ww_layer in delta_iter:
             
             print(ww_layer.layer_id, ww_layer.name)
-            self.assertEquals(1, len(ww_layer.Wmats))
+            self.assertEqual(1, len(ww_layer.Wmats))
             W = ww_layer.Wmats[0]
             
             layer_norm = np.linalg.norm(W)
@@ -2540,7 +2540,7 @@ class Test_DeltaLayerIterator(Test_Base):
         for ww_layer in delta_iter:
           
             print(ww_layer.layer_id, ww_layer.name)
-            self.assertEquals(1, len(ww_layer.Wmats))
+            self.assertEqual(1, len(ww_layer.Wmats))
             W = ww_layer.Wmats[0]
           
             layer_norm = np.linalg.norm(W)
@@ -2739,7 +2739,7 @@ class Test_PeftLayerIterator(Test_Base):
         details = self.watcher.analyze(peft='peft_only', layers=[15,20,22], pl_package=WW_POWERLAW)
 
         peft_details = self.watcher.analyze(peft=PEFT_WITH_BASE, layers=[15,20,22], pl_package=WW_POWERLAW)
-        self.assertEquals(len(peft_details), 3) 
+        self.assertEqual(len(peft_details), 3)
     
         expected_longname_0 = "base_model.model.bert.encoder.layer.0.attention.self.query"
         expected_longname_1 = "base_model.model.bert.encoder.layer.0.attention.self.query.lora_W_plus_AB.default"
@@ -2870,7 +2870,7 @@ class Test_Albert_DeltaLayerIterator(Test_Base):
         for ww_layer in delta_iter:
             
             print(ww_layer.layer_id, ww_layer.name)
-            self.assertEquals(1, len(ww_layer.Wmats))
+            self.assertEqual(1, len(ww_layer.Wmats))
             W = ww_layer.Wmats[0]
             
             layer_norm = np.linalg.norm(W)
@@ -2890,7 +2890,7 @@ class Test_Albert_DeltaLayerIterator(Test_Base):
         for ww_layer in delta_iter:
             
             print(ww_layer.layer_id, ww_layer.name)
-            self.assertEquals(1, len(ww_layer.Wmats))
+            self.assertEqual(1, len(ww_layer.Wmats))
             W = ww_layer.Wmats[0]
             
             layer_norm = np.linalg.norm(W)
@@ -4102,7 +4102,7 @@ class Test_VGG11_WWFlatFile(Test_VGG11_Base):
             state_dict_filename = os.path.join(model_dir, "pytorch_model.bin")
             torch.save(state_dict, state_dict_filename)
             
-            cls.config = ww.WeightWatcher.extract_pytorch_bins(model_dir=model_dir, model_name=model_name)
+            cls.config = ww.WeightWatcher.extract_pytorch_bins(model_dir=model_dir, tmp_dir=TEST_TMP_DIR, model_name=model_name)
             cls.weights_dir = cls.config['weights_dir']
             
         return
@@ -4775,7 +4775,7 @@ class Test_ResNet(Test_Base):
         print(details)
         expected_num_layers = 21
         actual_num_layers = len(details)
-        self.assertEquals(expected_num_layers, actual_num_layers)
+        self.assertEqual(expected_num_layers, actual_num_layers)
         return
 
 

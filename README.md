@@ -13,7 +13,7 @@
 **WeightWatcher** compares neural network layers and detects correlation traps
 using only model weights. No training or test data is required.
 
-[Install](#installation) · [Run an example](#usage) · [Read the results](#reading-fit-diagnostics) · [More examples](https://github.com/CalculatedContent/WeightWatcher-examples)
+[Install](#installation) · [Run an example](#usage) · [Analyze an LLM](#llms-and-attention-blocks) · [Read the results](#reading-fit-diagnostics) · [More examples](https://github.com/CalculatedContent/WeightWatcher-examples)
 
 ## Installation
 
@@ -22,6 +22,8 @@ python -m pip install weightwatcher
 ```
 
 Install the framework your model uses. WeightWatcher runs on CPU.
+For the unreleased 0.9.6 examples, run `python -m pip install -e .` from
+a 0.9.6 source checkout.
 
 ## Usage
 
@@ -61,218 +63,46 @@ print(watcher.get_summary(details))
 
 </details>
 
-### Attention blocks
+### LLMs and attention blocks
 
-With `attention_blocks=True`, each recognized block appears once in the
-order **Q, K, V, O**, then **OV, QK** for head 0, head 1 and so on. A block
-with eight query heads occupies 20 consecutive IDs before filtering. This
-order holds even when a checkpoint stores O first or splits the projections
-across files. Pass the whole checkpoint directory for a sharded model.
+In WeightWatcher 0.9.6, set `attention_blocks=True` to see how the weights
+in a transformer work together. WeightWatcher keeps the query, key, value
+and output projections (Q, K, V, O) and adds two **synthetic layers** per
+query head. **OV** combines the value and output projections to show what
+that head can write to the residual stream. **QK** describes how queries
+and keys interact before scaling and softmax.
+For supported SwiGLU and GELU feed-forward blocks, a **joint MLP** layer
+estimates the output covariance under a Gaussian input. These calculations
+use only the weights and leave the checkpoint unchanged.
 
-WeightWatcher exposes packed QKV weights as three separate projection rows.
-Use `get_Weights()` to retrieve one matrix in (output, input) orientation.
-The original checkpoint stays intact. With the option off, the original
-packed layer and ordinary IDs are unchanged.
-
-- `is_attention` marks all rows of a recognized block. Its projections and
-  products share `attention_block_id` and `attention_block_name`. The MLP
-  has separate provenance and shares the transformer path.
-- `is_synthetic` marks derived products and joint MLPs. Attention rows record
-  `attention_projection` and `attention_source`. For packed QKV, three rows
-  refer to the same source key. Keras uses logical projection paths.
-- IDs are assigned before filtering. Filtered layers, norms and framework
-  containers can leave gaps. Regenerate IDs from `describe()` using the same
-  model, head settings, layer map and `start_ids` as `analyze()`. Earlier
-  catalogs and ordinary-only APIs such as `remove_traps()` use different IDs.
-  When combining checkpoints, retain checkpoint identity, full block name
-  and either projection role or query head and product type.
-- A sliding window reuses the same weights. It creates no extra block or
-  product rows. These weight products do not encode runtime masks.
-
-To fit only the product rows with Slope-MP, select their IDs from the catalog.
+**Inspect the heads and MLPs.** Use a loaded PyTorch LLM or the path to a
+local safetensors checkpoint directory as `model`. This example uses Slope-MP.
 
 ```python
-catalog = watcher.describe(attention_blocks=True)
-ids = catalog.loc[catalog["is_attention"] & catalog["is_synthetic"], "layer_id"].tolist()
-if ids:
-    heads = watcher.analyze(
-        attention_blocks=True, layers=ids, pl_package="sharp_mp", pl_backend="cpu"
-    )
-    print(heads[["attention_block_name", "attention_head_id", "attention_pair",
-                 "alpha", "status", "sharp_mp_top_k", "sharp_mp_posterior_k",
-                 "energy_effective_rank", "alignment_pct"]])
-    spectrum = watcher.get_ESD(layer=ids[0], attention_blocks=True)
-    product = watcher.get_Weights(layer=ids[0], attention_blocks=True)[0]
+import weightwatcher as ww
+
+watcher = ww.WeightWatcher(model=model)
+blocks = watcher.analyze(attention_blocks=True, pl_package="sharp_mp", enable_stats=False)
+derived = blocks.loc[blocks["is_synthetic"]]
+cols = ["name", "alpha", "status"]
+print(derived.loc[derived["is_attention"], cols].head(4))
+print(derived.loc[derived["is_mlp"], cols].head(2))
 ```
 
-| Pair | Product in PyTorch storage order | Interpretation |
-| --- | --- | --- |
-| `OV` | `O[:, h] @ V[g, :]` | Value-to-output map. Its transpose is VO in row-vector notation. |
-| `QK` | `Q[h, :].T @ K[g, :]` | Raw query-key bilinear form, before scaling, normalization, positional encoding or softmax. |
-
-Here `h` selects a query head's channels and `g` selects the corresponding
-key/value channels. With grouped-query attention, consecutive query heads
-share the same KV head. The products use weights only and omit biases.
-
-- Use a PyTorch model, built Keras model, or local safetensors checkpoint
-  (including indexed shards). Supported layouts include separate projections,
-  BERT, nanoGPT, GPT-2, PyTorch MultiheadAttention and GPT-NeoX. Supply
-  `num_heads` and `num_kv_heads` if the model or `config.json` lacks the counts.
-  Repeat overrides on each call. Ambiguous or incomplete blocks produce warnings.
-- The default spectrum contains squared singular values. A thin QR decomposition
-  reduces the product to a head-sized matrix, omitting the structural zeros
-  from the larger model width. `min_evals` applies to that smaller dimension.
-  Experimental `attention_spectrum="singular"` changes units only for product rows.
-  For fit-only scans, `enable_stats=False` avoids forming dense products.
-- For a product $LR$ with shared dimension $d$, `weighted_alignment` is
-  $d\lVert LR\rVert_F^2/(\lVert L\rVert_F^2\lVert R\rVert_F^2)$.
-  `alignment_pct` is `100 * (weighted_alignment - 1)`. Its expected value
-  under a random orthogonal rotation between the factors is zero.
-  `alignment` is the cosine between the two shared-space Gram matrices.
-  `top_k_alignment` measures their leading subspace overlap and is undefined
-  for a tie at the cutoff. These diagnostics depend on the factors.
-- Check fit status and tail counts before averaging. `sharp_mp_top_k` counts
-  consecutive selected modes from the top. `sharp_mp_posterior_k` counts all
-  posterior-selected modes. See [model averages](#joint-mlp-layers-and-model-averages)
-  for the default selection of Q, K, OV and joint MLP rows.
-- `randomize=True` and `traps=True` shuffle entries of the full product.
-  For the OpenSci control, pass `attention_rotation` to insert an orthogonal
-  matrix between the two factors. This preserves each factor's singular values.
-  The option accepts a square matrix or a function of the block ID, query head
-  ID, pair and head dimension. The result is marked `attention_rotated=True`.
-
-For example, the following control reuses a reproducible random rotation for
-each head and pair across checkpoints. Change the draw number to resample.
+**Compare model averages without refitting.** The default block average
+weights each eligible Q, K, learned OV head and joint MLP by its effective
+rank. V, O, QK and the individual MLP projections remain available for
+inspection. `alpha_count` tells you how many fits contributed. A head can
+have too few tail modes for Slope-MP. If no fits qualify, the count is
+zero and the average is `NaN`.
 
 ```python
-import numpy as np
-
-def rotation(block, head, pair, dim, draw=1):
-    seed = np.random.SeedSequence([42, block, head, int(pair == "QK"), draw])
-    u, r = np.linalg.qr(np.random.default_rng(seed).standard_normal((dim, dim)))
-    return u * np.where(np.diag(r) < 0, -1.0, 1.0)
-
-if ids:
-    control = watcher.analyze(
-        attention_blocks=True, layers=ids, attention_rotation=rotation,
-        pl_package="sharp_mp", pl_backend="cpu"
-    )
+summary = watcher.get_summary(blocks)
+print("Block α", summary["alpha"], "from", summary["alpha_count"], "fits")
+print("Native-layer α", watcher.get_summary(blocks, model_average="legacy")["alpha"])
 ```
 
-### Joint MLP layers and model averages
-
-With `attention_blocks=True`, WeightWatcher 0.9.6 also discovers supported
-feed-forward blocks. A transformer layer with gated projections emits the
-following rows, with IDs assigned before filtering.
-
-| Rows in order | Role in the default exponent average |
-| --- | --- |
-| Q, K, V, O | Include the full Q and K projections once each. Keep V and O as diagnostics. |
-| OV, QK for each query head | Include each learned OV in squared units. Keep QK, rotated controls and singular-unit products as diagnostics. |
-| Up, gate, down | Keep each native projection as a diagnostic. Ungated MLPs omit the gate. |
-| Joint MLP | Include one synthetic response per feed-forward block, regardless of head count. |
-
-This selection counts the value-to-output map once and represents the gated
-nonlinearity as a single response. In a standard attention head, inserting an
-invertible change of basis between V and O leaves their product unchanged.
-For the MLP, a gate changes how the input projection reaches the output.
-A separate exponent for each factor cannot describe that interaction.
-
-`transformer_block_name` links sibling attention and MLP rows by full path.
-`is_mlp`, `mlp_block_name`, `mlp_block_id`, `mlp_activation`, `mlp_projection`
-and `mlp_source` identify the MLP and its inputs. For a joint row,
-`is_synthetic=True`, `mlp_projection="joint"` and `spectrum_type="covariance"`.
-For example, `model.layers.3.mlp.joint` follows that MLP's projections. Joint
-rows have no attention head ID. For the earlier attention-only catalog, pass
-`mlp_blocks=False` to every block API, including ID lookups.
-
-The joint calculation approximates the response to a standard Gaussian
-input using its linear and centered quadratic terms. For SwiGLU it includes
-both quadratic contractions, including the up–gate exchange term. Input
-biases enter the calculation. An additive output bias cancels on centering.
-If the resulting output covariance is $C$ and the output width is $d$,
-`get_ESD()` returns the eigenvalues of $C/d$ directly. A second squaring
-would fit a different exponent. `get_Weights()` returns the symmetric positive
-semidefinite square root of $C/d$, so its squared singular values reproduce
-the same ESD. The covariance describes a Gaussian approximation to the
-weights' response. No token activations or perplexities enter the calculation.
-
-Supported MLP sources are PyTorch modules and safetensors, including indexed
-shards. The recognized families include up/gate/down, Pico SwiGLU, Llama
-feed_forward, GPT-2 and nanoGPT, GPT-NeoX and BERT GELU projections.
-GELU variants with tanh approximations use the exact GELU reference function
-in this analysis. For unannotated layouts, the projection names determine
-the activation family. Unsupported or incomplete recognized layouts issue a
-warning and keep their native layers. Keras MLPs and routed experts are
-outside this calculation. Only eligible rows present in the supplied frame
-contribute, so filtered runs and unsupported modules can yield partial averages.
-
-#### Choosing the average
-
-```python
-from weightwatcher.model_average import model_average
-
-# Use the Slope-MP estimator from the joint MLP study.
-details = watcher.analyze(
-    attention_blocks=True, pl_package="sharp_mp",
-    model_average="auto", enable_stats=False,
-)
-summary = watcher.get_summary(details)
-print(summary["alpha"], summary["alpha_count"])
-
-# Both paths reuse the existing DataFrame. No model or refitting is needed.
-print(model_average(details, method="effective_rank"))
-print(watcher.get_summary(details, model_average="legacy")["alpha"])
-```
-
-- `"auto"` selects `"effective_rank"` for block analyses and `"legacy"` for
-  ordinary analyses. The DataFrame records the choice in
-  `details.attrs["model_average"]`. After CSV export, pass the method explicitly
-  to override the default inferred from the block columns.
-- `"effective_rank"` computes $\sum_i r_i\alpha_i / \sum_i r_i$ over eligible
-  rows. Here $r_i=\exp(-\sum_j p_{ij}\log p_{ij})$ and $p_{ij}$ is the share
-  of total spectral energy in mode $j$. Each head has its own rank weight.
-  All eligible rows are pooled directly, with no separate mean by role or
-  depth. The weight uses the complete spectrum. This is an experimental
-  summary whose predictive value must be tested separately.
-- A fit needs a finite positive exponent, a positive finite rank and a
-  successful fit status. Slope-MP also requires convergence, an interior
-  estimate, finite tail KS and at least two consecutive leading tail modes.
-  The tail cutoff is an eligibility rule. No extra confidence multiplier
-  is applied. Each estimator has its own mask and `alpha_count`. No eligible
-  fits gives a NaN exponent and count zero. For a prefixed fit use, for
-  example, `model_average(details, prefix="slp_mp_")`.
-- `"legacy"` restores the arithmetic mean over successful native rows.
-  `include_synthetic=True` in `get_summary()` retains the old all-row diagnostic
-  mean. Shared diagnostics such as stable rank retain their historical
-  means. The method changes exponent-related averages and leaves individual
-  estimates intact. The estimator itself still defaults to WWFit MLE.
-- `enable_stats=False` retains `energy_effective_rank` for block fits and
-  avoids constructing the dense OV products and MLP square roots unless
-  another requested analysis needs them. For a metadata-only pass, use
-  `describe()` or turn off both fits and statistics.
-
-#### Block regressions
-
-For the offline Pico Large regression, set `WW_PICO_LARGE_125000` to the
-directory containing `config.json` and `model.safetensors` from
-[Pico Large at step 125000](https://huggingface.co/pico-lm/pico-decoder-large/tree/dc35be996509151e2b2a2066a545a54a6e4900cb).
-Run `python -m pytest tests/test_joint_mlp_layers.py -k pico_large`. The test
-validates the checkpoint hash and compares the Slope-MP exponent, tail counts
-and effective rank of block 2 against the archived joint calculation.
-
-Run `WW_RUN_DOWNLOADS=1 python -m pytest tests/test_attention_download.py`
-to check a pinned SmolLM2 checkpoint with two safetensors files (538 MB).
-The test verifies both shard hashes and compares projections and products
-with direct tensor reads. The local tests in `tests/test_attention.py` also
-cover blocks with their Q, K, V and O weights split between shards.
-
-To repeat the offline regressions, set `WW_OPENSCI_ARCHIVE` to the path of
-`OpenSci_VO_QK_experiment.zip` for the learned and first-rotation checks or
-`WW_OPENSCI_STUDY` to the path of `GPT_VO_study.zip` for the wider VO refit.
-Run `python -m pytest tests/test_attention_opensci.py` with NumPy 2.3.5 and
-SciPy 1.17.0. The archive tests use the original experiment seeds. Other
-numerical libraries can change borderline fits and tail counts.
+[Select heads and inspect spectra](#attention-blocks) · [Joint MLPs and averaging rules](#joint-mlp-layers-and-model-averages)
 
 ### Correlation traps
 
@@ -397,6 +227,9 @@ Use `pl_package` to choose one estimator or [compare several](#reading-fit-diagn
 
 | Option | What you get |
 | --- | --- |
+| `attention_blocks=True` | [Per-head OV and QK products and joint MLP layers](#llms-and-attention-blocks) |
+| `mlp_blocks=False` | Keep [attention products](#attention-blocks) and skip joint MLPs in block mode |
+| `model_average="auto"` | [Effective-rank weighting](#choosing-the-average) in block mode and native-layer means otherwise |
 | `traps=True` | [Correlation traps](#correlation-traps) per layer (`num_traps`) |
 | `pl_package=None` | [Weight and spectral statistics](#shared-spectral-metrics) without a power-law fit |
 | `pl_package="ww"` | **[WWFit MLE](#power-law-fits) (default)** estimates the power-law tail |
@@ -930,6 +763,221 @@ This is a provisional diagnostic, not a derived Silverstein-specific ERG law.
 rank cutoff instead. Missing new-formula crossings return NaN.
 
 </details>
+
+## Transformer block reference
+
+### Attention blocks
+
+With `attention_blocks=True`, each recognized block appears once in the
+order **Q, K, V, O**, then **OV, QK** for head 0, head 1 and so on. A block
+with eight query heads occupies 20 consecutive IDs before filtering. This
+order holds even when a checkpoint stores O first or splits the projections
+across files. Pass the whole checkpoint directory for a sharded model.
+
+WeightWatcher exposes packed QKV weights as three separate projection rows.
+Use `get_Weights()` to retrieve one matrix in (output, input) orientation.
+The original checkpoint stays intact. With the option off, the original
+packed layer and ordinary IDs are unchanged.
+
+- `is_attention` marks all rows of a recognized block. Its projections and
+  products share `attention_block_id` and `attention_block_name`. The MLP
+  has separate provenance and shares the transformer path.
+- `is_synthetic` marks derived products and joint MLPs. Attention rows record
+  `attention_projection` and `attention_source`. For packed QKV, three rows
+  refer to the same source key. Keras uses logical projection paths.
+- IDs are assigned before filtering. Filtered layers, norms and framework
+  containers can leave gaps. Regenerate IDs from `describe()` using the same
+  model, head settings, layer map and `start_ids` as `analyze()`. Earlier
+  catalogs and ordinary-only APIs such as `remove_traps()` use different IDs.
+  When combining checkpoints, retain checkpoint identity, full block name
+  and either projection role or query head and product type.
+- A sliding window reuses the same weights. It creates no extra block or
+  product rows. These weight products do not encode runtime masks.
+
+To fit only the product rows with Slope-MP, select their IDs from the catalog.
+
+```python
+catalog = watcher.describe(attention_blocks=True)
+ids = catalog.loc[catalog["is_attention"] & catalog["is_synthetic"], "layer_id"].tolist()
+if ids:
+    heads = watcher.analyze(
+        attention_blocks=True, layers=ids, pl_package="sharp_mp", pl_backend="cpu"
+    )
+    print(heads[["attention_block_name", "attention_head_id", "attention_pair",
+                 "alpha", "status", "sharp_mp_top_k", "sharp_mp_posterior_k",
+                 "energy_effective_rank", "alignment_pct"]])
+    spectrum = watcher.get_ESD(layer=ids[0], attention_blocks=True)
+    product = watcher.get_Weights(layer=ids[0], attention_blocks=True)[0]
+```
+
+| Pair | Product in PyTorch storage order | Interpretation |
+| --- | --- | --- |
+| `OV` | `O[:, h] @ V[g, :]` | Value-to-output map. Its transpose is VO in row-vector notation. |
+| `QK` | `Q[h, :].T @ K[g, :]` | Raw query-key bilinear form, before scaling, normalization, positional encoding or softmax. |
+
+Here `h` selects a query head's channels and `g` selects the corresponding
+key/value channels. With grouped-query attention, consecutive query heads
+share the same KV head. The products use weights only and omit biases.
+
+- Use a PyTorch model, built Keras model, or local safetensors checkpoint
+  (including indexed shards). Supported layouts include separate projections,
+  BERT, nanoGPT, GPT-2, PyTorch MultiheadAttention and GPT-NeoX. Supply
+  `num_heads` and `num_kv_heads` if the model or `config.json` lacks the counts.
+  Repeat overrides on each call. Ambiguous or incomplete blocks produce warnings.
+- The default spectrum contains squared singular values. A thin QR decomposition
+  reduces the product to a head-sized matrix, omitting the structural zeros
+  from the larger model width. `min_evals` applies to that smaller dimension.
+  Experimental `attention_spectrum="singular"` changes units only for product rows.
+  For fit-only scans, `enable_stats=False` avoids forming dense products.
+- For a product $LR$ with shared dimension $d$, `weighted_alignment` is
+  $d\lVert LR\rVert_F^2/(\lVert L\rVert_F^2\lVert R\rVert_F^2)$.
+  `alignment_pct` is `100 * (weighted_alignment - 1)`. Its expected value
+  under a random orthogonal rotation between the factors is zero.
+  `alignment` is the cosine between the two shared-space Gram matrices.
+  `top_k_alignment` measures their leading subspace overlap and is undefined
+  for a tie at the cutoff. These diagnostics depend on the factors.
+- Check fit status and tail counts before averaging. `sharp_mp_top_k` counts
+  consecutive selected modes from the top. `sharp_mp_posterior_k` counts all
+  posterior-selected modes. See [model averages](#joint-mlp-layers-and-model-averages)
+  for the default selection of Q, K, OV and joint MLP rows.
+- `randomize=True` and `traps=True` shuffle entries of the full product.
+  For the OpenSci control, pass `attention_rotation` to insert an orthogonal
+  matrix between the two factors. This preserves each factor's singular values.
+  The option accepts a square matrix or a function of the block ID, query head
+  ID, pair and head dimension. The result is marked `attention_rotated=True`.
+
+For example, the following control reuses a reproducible random rotation for
+each head and pair across checkpoints. Change the draw number to resample.
+
+```python
+import numpy as np
+
+def rotation(block, head, pair, dim, draw=1):
+    seed = np.random.SeedSequence([42, block, head, int(pair == "QK"), draw])
+    u, r = np.linalg.qr(np.random.default_rng(seed).standard_normal((dim, dim)))
+    return u * np.where(np.diag(r) < 0, -1.0, 1.0)
+
+if ids:
+    control = watcher.analyze(
+        attention_blocks=True, layers=ids, attention_rotation=rotation,
+        pl_package="sharp_mp", pl_backend="cpu"
+    )
+```
+
+### Joint MLP layers and model averages
+
+With `attention_blocks=True`, WeightWatcher 0.9.6 also discovers supported
+feed-forward blocks. A transformer layer with gated projections emits the
+following rows, with IDs assigned before filtering.
+
+| Rows in order | Role in the default exponent average |
+| --- | --- |
+| Q, K, V, O | Include the full Q and K projections once each. Keep V and O as diagnostics. |
+| OV, QK for each query head | Include each learned OV in squared units. Keep QK, rotated controls and singular-unit products as diagnostics. |
+| Up, gate, down | Keep each native projection as a diagnostic. Ungated MLPs omit the gate. |
+| Joint MLP | Include one synthetic response per feed-forward block, regardless of head count. |
+
+This selection counts the value-to-output map once and represents the gated
+nonlinearity as a single response. In a standard attention head, inserting an
+invertible change of basis between V and O leaves their product unchanged.
+For the MLP, a gate changes how the input projection reaches the output.
+A separate exponent for each factor cannot describe that interaction.
+
+`transformer_block_name` links sibling attention and MLP rows by full path.
+`is_mlp`, `mlp_block_name`, `mlp_block_id`, `mlp_activation`, `mlp_projection`
+and `mlp_source` identify the MLP and its inputs. For a joint row,
+`is_synthetic=True`, `mlp_projection="joint"` and `spectrum_type="covariance"`.
+For example, `model.layers.3.mlp.joint` follows that MLP's projections. Joint
+rows have no attention head ID. For the earlier attention-only catalog, pass
+`mlp_blocks=False` to every block API, including ID lookups.
+
+The joint calculation approximates the response to a standard Gaussian
+input using its linear and centered quadratic terms. For SwiGLU it includes
+both quadratic contractions, including the up–gate exchange term. Input
+biases enter the calculation. An additive output bias cancels on centering.
+If the resulting output covariance is $C$ and the output width is $d$,
+`get_ESD()` returns the eigenvalues of $C/d$ directly. A second squaring
+would fit a different exponent. `get_Weights()` returns the symmetric positive
+semidefinite square root of $C/d$, so its squared singular values reproduce
+the same ESD. The covariance describes a Gaussian approximation to the
+weights' response. No token activations or perplexities enter the calculation.
+
+Supported MLP sources are PyTorch modules and safetensors, including indexed
+shards. The recognized families include up/gate/down, Pico SwiGLU, Llama
+feed_forward, GPT-2 and nanoGPT, GPT-NeoX and BERT GELU projections.
+GELU variants with tanh approximations use the exact GELU reference function
+in this analysis. For unannotated layouts, the projection names determine
+the activation family. Unsupported or incomplete recognized layouts issue a
+warning and keep their native layers. Keras MLPs and routed experts are
+outside this calculation. Only eligible rows present in the supplied frame
+contribute, so filtered runs and unsupported modules can yield partial averages.
+
+#### Choosing the average
+
+```python
+from weightwatcher.model_average import model_average
+
+# Use the Slope-MP estimator from the joint MLP study.
+details = watcher.analyze(
+    attention_blocks=True, pl_package="sharp_mp",
+    model_average="auto", enable_stats=False,
+)
+summary = watcher.get_summary(details)
+print(summary["alpha"], summary["alpha_count"])
+
+# Both paths reuse the existing DataFrame. No model or refitting is needed.
+print(model_average(details, method="effective_rank"))
+print(watcher.get_summary(details, model_average="legacy")["alpha"])
+```
+
+- `"auto"` selects `"effective_rank"` for block analyses and `"legacy"` for
+  ordinary analyses. The DataFrame records the choice in
+  `details.attrs["model_average"]`. After CSV export, pass the method explicitly
+  to override the default inferred from the block columns.
+- `"effective_rank"` computes $\sum_i r_i\alpha_i / \sum_i r_i$ over eligible
+  rows. Here $r_i=\exp(-\sum_j p_{ij}\log p_{ij})$ and $p_{ij}$ is the share
+  of total spectral energy in mode $j$. Each head has its own rank weight.
+  All eligible rows are pooled directly, with no separate mean by role or
+  depth. The weight uses the complete spectrum. This is an experimental
+  summary whose predictive value must be tested separately.
+- A fit needs a finite positive exponent, a positive finite rank and a
+  successful fit status. Slope-MP also requires convergence, an interior
+  estimate, finite tail KS and at least two consecutive leading tail modes.
+  The tail cutoff is an eligibility rule. No extra confidence multiplier
+  is applied. Each estimator has its own mask and `alpha_count`. No eligible
+  fits gives a NaN exponent and count zero. For a prefixed fit use, for
+  example, `model_average(details, prefix="slp_mp_")`.
+- `"legacy"` restores the arithmetic mean over successful native rows.
+  `include_synthetic=True` in `get_summary()` requests an arithmetic mean
+  across native and synthetic rows. Shared diagnostics such as stable rank retain their historical
+  means. The method changes exponent-related averages and leaves individual
+  estimates intact. The estimator itself still defaults to WWFit MLE.
+- `enable_stats=False` retains `energy_effective_rank` for block fits and
+  avoids constructing the dense OV products and MLP square roots unless
+  another requested analysis needs them. For a metadata-only pass, use
+  `describe()` or turn off both fits and statistics.
+
+#### Block regressions
+
+For the offline Pico Large regression, set `WW_PICO_LARGE_125000` to the
+directory containing `config.json` and `model.safetensors` from
+[Pico Large at step 125000](https://huggingface.co/pico-lm/pico-decoder-large/tree/dc35be996509151e2b2a2066a545a54a6e4900cb).
+Run `python -m pytest tests/test_joint_mlp_layers.py -k pico_large`. The test
+validates the checkpoint hash and compares the Slope-MP exponent, tail counts
+and effective rank of block 2 against the archived joint calculation.
+
+Run `WW_RUN_DOWNLOADS=1 python -m pytest tests/test_attention_download.py`
+to check a pinned SmolLM2 checkpoint with two safetensors files (538 MB).
+The test verifies both shard hashes and compares projections and products
+with direct tensor reads. The local tests in `tests/test_attention.py` also
+cover blocks with their Q, K, V and O weights split between shards.
+
+To repeat the offline regressions, set `WW_OPENSCI_ARCHIVE` to the path of
+`OpenSci_VO_QK_experiment.zip` for the learned and first-rotation checks or
+`WW_OPENSCI_STUDY` to the path of `GPT_VO_study.zip` for the wider VO refit.
+Run `python -m pytest tests/test_attention_opensci.py` with NumPy 2.3.5 and
+SciPy 1.17.0. The archive tests use the original experiment seeds. Other
+numerical libraries can change borderline fits and tail counts.
 
 ## Model and device options
 

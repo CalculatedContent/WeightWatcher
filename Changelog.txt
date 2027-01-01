@@ -8,17 +8,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [0.9.6] - Unreleased
 
+### Upgrading from 0.9.5
+
+- Existing `analyze()` calls keep the ordinary layer catalog, WWFit MLE default and native-layer averaging. Start with the [LLM examples](./README.md#llms-and-attention-blocks) to opt into transformer blocks. Use `pl_package="sharp_mp"` for Slope-MP.
+- With `attention_blocks=True`, refresh layer selections with `describe()`. The expanded catalog can change numeric IDs. Repeat the same head counts, `start_ids`, and `mlp_blocks` settings for analysis and lookup. IDs are assigned before filtering, so a filtered result can contain gaps.
+- For a comparison across checkpoints, keep the estimator, spectrum units and averaging method fixed. Match rows by full block path and projection, or by path, query head and pair. Check the number of contributing fits when comparing model α.
+
 ### Added
 
-- Opt-in [attention blocks](./README.md#attention-blocks) expose OV and QK products by head through `describe()`, `analyze()`, `get_Weights()` and `get_ESD()`. Products support grouped-query sharing, compact spectra, alignment diagnostics and orthogonal rotation controls.
-- With attention blocks enabled, each block has four projection rows in Q, K, V, O order followed immediately by OV and QK for each query head. Packed projections are exposed separately. Use the new `describe()` IDs for selections, including on indexed shards. Block names and IDs link native and synthetic rows.
-- Added loader, numerical and regression tests, including optional offline replays of the OpenSci pilot and wider VO study.
-- Recognized SwiGLU and GELU blocks emit their individual projections followed by one joint MLP row. Set `mlp_blocks=False` in attention mode to restore the earlier catalog. Regenerate IDs with the same options on each call.
-- `weightwatcher.model_average` provides independently testable DataFrame summaries and scalar exponent averages.
+#### Attention projections and products
+
+- [Block analysis](./README.md#attention-blocks) is available in `describe()`, `analyze()`, `get_Weights()` and `get_ESD()`. Each complete block yields Q, K, V and O, followed by OV and QK for each query head. An eight-head block has 20 attention rows before filtering. Packed QKV weights are split without changing the checkpoint.
+- OV is the per-head value-to-output map `O_h @ V_g`. QK is the raw bilinear form `Q_h.T @ K_g`. The index g selects the key/value head shared by the query head h. Products omit biases, runtime masks, position transforms, scaling and softmax.
+- Use `num_heads` and `num_kv_heads` to supply missing counts. Supported sources include PyTorch, built Keras attention and local safetensors, including indexed shards. Recognized layouts include separate projections, BERT, nanoGPT, GPT-2, GPT-NeoX and PyTorch MultiheadAttention. Ambiguous or incomplete blocks emit warnings.
+- Inspect `attention_block_name`, `attention_block_id`, `attention_projection` and `attention_source` for provenance. Product rows record `attention_head_id`, `attention_kv_head_id`, `attention_pair` and `spectrum_type`. Use `is_attention` together with `is_synthetic` to select only attention products.
+- Compact QR reductions recover product spectra without the structural zeros of the full width-by-width matrix. Size filters on the number of eigenvalues use the compact dimension. The default `attention_spectrum="squared"` fits squared singular values. Experimental `"singular"` changes product fits only. Energy ranks still use squared singular values.
+- Product rows report `alignment`, `weighted_alignment`, `alignment_pct` and `top_k_alignment`. Pass an orthogonal matrix or a callback to `attention_rotation` to rotate the shared head space while preserving each factor’s singular values. The result carries `attention_rotated=True`. Entry shuffling remains a separate control.
+
+#### Joint feed-forward layers
+
+- Block analysis also groups supported PyTorch and safetensors SwiGLU and GELU layers. The native up, optional gate and down projections are followed by one [joint MLP row](./README.md#joint-mlp-layers-and-model-averages) per recognized MLP. Set `mlp_blocks=False` alongside `attention_blocks=True` to skip this expansion.
+- `transformer_block_name` links attention and feed-forward rows even when their tensors span shards. Joint rows have `is_mlp=True`, `is_synthetic=True`, `mlp_projection="joint"` and `spectrum_type="covariance"`. Use `mlp_block_name`, `mlp_activation` and `mlp_source` to trace the factors.
+- The joint spectrum approximates the response to standard Gaussian inputs using linear and centered quadratic terms. SwiGLU includes the up–gate exchange term. Input biases enter the response and a constant output bias cancels on centering. This is a weight-based approximation independent of token activations.
+- For output covariance C and width d, `get_ESD()` returns eigenvalues of C/d directly. `get_Weights()` returns its symmetric positive semidefinite square root. The fitter uses the covariance eigenvalues once.
+- Unsupported MLP layouts retain native layers. Keras MLPs and routed experts are outside the joint calculation. Block analysis requires the standard pooled iterator and cannot be combined with `intra`, `stacked`, `peft`, a base model, FFT or MoE expansion.
 
 ### Changed
 
-- In block mode, `get_summary()` now computes effective-rank-weighted exponent averages over eligible Q, K, OV and joint MLP fits. Pass `model_average="legacy"` to `analyze()` or `get_summary()` for the native-layer arithmetic mean. Ordinary scans keep their existing default.
+#### Model averages
+
+- [Choosing the average](./README.md#choosing-the-average) documents `model_average="auto"`. It selects `"effective_rank"` for block scans and `"legacy"` for ordinary scans. Change the method in `get_summary(details, model_average=...)` without refitting. The `weightwatcher.model_average` module also exposes a DataFrame summary and a scalar `model_average()` helper.
+- The new mean pools each eligible full Q and K, each learned OV head in squared units and one joint response per MLP. Each row is weighted by the exponential of its full spectral energy entropy. Individual V, O and MLP projections, QK, rotated OV and singular-unit OV remain diagnostics. There is no intermediate average by depth or role.
+- Effective-rank weighting applies to `alpha`, `alpha_weighted` and `log_alpha_norm`. Norms and stable rank retain arithmetic summaries. `model_average="legacy"` uses native rows and excludes failed fits. `include_synthetic=True` requests an arithmetic summary across native and synthetic rows.
+- Each estimator uses its own successful fits with positive finite α and effective rank. Slope-MP also checks convergence, an interior exponent, finite tail KS and at least two consecutive leading tail modes (`sharp_mp_top_k`). Tail size controls eligibility only. No additional confidence multiplier is applied.
+- The weighted summary includes `alpha_count` for each estimator, using the estimator prefix where applicable. No eligible fits gives count zero and NaN α. A filtered DataFrame summarizes only its available rows. The selected method is stored in `details.attrs["model_average"]`. Specify it explicitly after a CSV round trip to reproduce a nondefault choice.
+- `enable_stats=False` retains `energy_effective_rank` for block fits. Fit-only scans avoid building dense attention products and joint MLP square roots. `describe()` lists the catalog without computing the joint covariance.
+
+### Fixed
+
+- Layer-name filters treat a leading hyphen as exclusion and preserve hyphens inside names. Block lookups honor `start_ids`. Local safetensors discovery also accepts single-file paths and shard directories with nonstandard filenames.
+
+### Tests
+
+- Added deterministic tests for packed and separate projections, grouped key/value heads, projection order across shards, compact versus dense spectra, basis changes, rotation controls and alignment edge cases.
+- Added joint covariance, bias, spectrum and square-root checks, plus DataFrame tests for role selection, failed fits, estimator prefixes, filtered inputs, empty averages and legacy behavior.
+- Download checks cover BERT via safetensors, PyTorch and Keras, plus grouped-query and two-shard SmolLM2. [Optional offline regressions](./README.md#block-regressions) require the OpenSci archives or the pinned Pico Large step 125000 checkpoint.
 
 ## [0.9.5] - Unreleased
 

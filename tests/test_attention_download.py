@@ -49,12 +49,26 @@ def _checkpoint():
 def test_attention_two_shard_smollm2():
     folder, index = _checkpoint()
     watcher = ww.WeightWatcher(model=str(folder))
-    opts = dict(attention_blocks=True, min_evals=1, start_ids=0)
+    opts = dict(attention_blocks=True, min_evals=1, start_ids=0, mlp_blocks=False)
     catalog = watcher.describe(**opts)
     assert catalog.layer_id.is_unique and catalog.name.is_unique
     assert catalog.is_attention.sum() == 30 * (4 + 18)
     assert catalog.is_synthetic.sum() == 30 * 18
     assert not catalog.loc[~catalog.is_attention, "is_synthetic"].any()
+
+    # The default catalog also groups the MLP with its sibling attention.
+    expanded = watcher.describe(attention_blocks=True, min_evals=1)
+    assert expanded.layer_id.is_unique and expanded.name.is_unique
+    assert expanded.is_synthetic.sum() == 30 * 19
+    assert expanded.is_mlp.sum() == 30 * 4
+    for b in range(30):
+        parent = f"model.layers.{b}"
+        bundle = expanded[expanded.transformer_block_name.eq(parent)]
+        assert bundle.layer_id.diff().dropna().eq(1).all()
+        assert bundle.is_attention.tolist() == [True] * 22 + [False] * 4
+        assert bundle.mlp_projection.iloc[-4:].tolist() == ["up", "gate", "down", "joint"]
+        assert bundle.iloc[-1]["name"] == f"{parent}.mlp.joint"
+        assert bundle.is_synthetic.iloc[-4:].tolist() == [False] * 3 + [True]
 
     # The published index lists K,O,Q,V. WW emits Q,K,V,O followed by the
     # head products, reserving IDs for both preceding layer norms in each block.
@@ -95,7 +109,7 @@ def test_attention_two_shard_smollm2():
     for column in ("layer_id", "name", "is_attention", "is_synthetic", "attention_block_id"):
         assert result[column].tolist() == selected[column].tolist()
     for row in result.itertuples():
-        actual, = watcher.get_Weights(layer=int(row.layer_id), attention_blocks=True)
+        actual, = watcher.get_Weights(layer=int(row.layer_id), attention_blocks=True, mlp_blocks=False)
         expected = targets[row.name]
         if row.is_synthetic:
             np.testing.assert_allclose(actual, expected, rtol=3e-5, atol=3e-6)

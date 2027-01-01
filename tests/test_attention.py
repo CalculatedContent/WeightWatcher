@@ -151,7 +151,7 @@ def case(request, tmp_path_factory):
 
 
 def _synthetic(frame):
-    return frame.loc[frame.is_synthetic.eq(True)]
+    return frame.loc[frame.is_synthetic.eq(True) & frame.is_attention.eq(True)]
 
 
 @pytest.fixture(scope="module")

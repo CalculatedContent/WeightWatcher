@@ -75,9 +75,9 @@ The original checkpoint stays intact. With the option off, the original
 packed layer and ordinary IDs are unchanged.
 
 - `is_attention` marks all rows of a recognized block. Its projections and
-  products share `attention_block_id` and `attention_block_name`. Other rows
-  have both flags set to false and no block assignment.
-- `is_synthetic` marks only the derived products. Projection rows record
+  products share `attention_block_id` and `attention_block_name`. The MLP
+  has separate provenance and shares the transformer path.
+- `is_synthetic` marks derived products and joint MLPs. Attention rows record
   `attention_projection` and `attention_source`. For packed QKV, three rows
   refer to the same source key. Keras uses logical projection paths.
 - IDs are assigned before filtering. Filtered layers, norms and framework
@@ -93,7 +93,7 @@ To fit only the product rows with Slope-MP, select their IDs from the catalog.
 
 ```python
 catalog = watcher.describe(attention_blocks=True)
-ids = catalog.loc[catalog["is_synthetic"], "layer_id"].tolist()
+ids = catalog.loc[catalog["is_attention"] & catalog["is_synthetic"], "layer_id"].tolist()
 if ids:
     heads = watcher.analyze(
         attention_blocks=True, layers=ids, pl_package="sharp_mp", pl_backend="cpu"
@@ -133,9 +133,8 @@ share the same KV head. The products use weights only and omit biases.
   for a tie at the cutoff. These diagnostics depend on the factors.
 - Check fit status and tail counts before averaging. `sharp_mp_top_k` counts
   consecutive selected modes from the top. `sharp_mp_posterior_k` counts all
-  posterior-selected modes. For a checkpoint mean, weight each eligible head's
-  α by its `energy_effective_rank` and keep OV and QK separate.
-  `get_summary()` excludes synthetic rows unless `include_synthetic=True`.
+  posterior-selected modes. See [model averages](#joint-mlp-layers-and-model-averages)
+  for the default selection of Q, K, OV and joint MLP rows.
 - `randomize=True` and `traps=True` shuffle entries of the full product.
   For the OpenSci control, pass `attention_rotation` to insert an orthogonal
   matrix between the two factors. This preserves each factor's singular values.
@@ -159,6 +158,108 @@ if ids:
         pl_package="sharp_mp", pl_backend="cpu"
     )
 ```
+
+### Joint MLP layers and model averages
+
+With `attention_blocks=True`, WeightWatcher 0.9.6 also discovers supported
+feed-forward blocks. A transformer layer with gated projections emits the
+following rows, with IDs assigned before filtering.
+
+| Rows in order | Role in the default exponent average |
+| --- | --- |
+| Q, K, V, O | Include the full Q and K projections once each. Keep V and O as diagnostics. |
+| OV, QK for each query head | Include each learned OV in squared units. Keep QK, rotated controls and singular-unit products as diagnostics. |
+| Up, gate, down | Keep each native projection as a diagnostic. Ungated MLPs omit the gate. |
+| Joint MLP | Include one synthetic response per feed-forward block, regardless of head count. |
+
+This selection counts the value-to-output map once and represents the gated
+nonlinearity as a single response. In a standard attention head, inserting an
+invertible change of basis between V and O leaves their product unchanged.
+For the MLP, a gate changes how the input projection reaches the output.
+A separate exponent for each factor cannot describe that interaction.
+
+`transformer_block_name` links sibling attention and MLP rows by full path.
+`is_mlp`, `mlp_block_name`, `mlp_block_id`, `mlp_activation`, `mlp_projection`
+and `mlp_source` identify the MLP and its inputs. For a joint row,
+`is_synthetic=True`, `mlp_projection="joint"` and `spectrum_type="covariance"`.
+For example, `model.layers.3.mlp.joint` follows that MLP's projections. Joint
+rows have no attention head ID. For the earlier attention-only catalog, pass
+`mlp_blocks=False` to every block API, including ID lookups.
+
+The joint calculation approximates the response to a standard Gaussian
+input using its linear and centered quadratic terms. For SwiGLU it includes
+both quadratic contractions, including the up–gate exchange term. Input
+biases enter the calculation. An additive output bias cancels on centering.
+If the resulting output covariance is $C$ and the output width is $d$,
+`get_ESD()` returns the eigenvalues of $C/d$ directly. A second squaring
+would fit a different exponent. `get_Weights()` returns the symmetric positive
+semidefinite square root of $C/d$, so its squared singular values reproduce
+the same ESD. The covariance describes a Gaussian approximation to the
+weights' response. No token activations or perplexities enter the calculation.
+
+Supported MLP sources are PyTorch modules and safetensors, including indexed
+shards. The recognized families include up/gate/down, Pico SwiGLU, Llama
+feed_forward, GPT-2 and nanoGPT, GPT-NeoX and BERT GELU projections.
+GELU variants with tanh approximations use the exact GELU reference function
+in this analysis. For unannotated layouts, the projection names determine
+the activation family. Unsupported or incomplete recognized layouts issue a
+warning and keep their native layers. Keras MLPs and routed experts are
+outside this calculation. Only eligible rows present in the supplied frame
+contribute, so filtered runs and unsupported modules can yield partial averages.
+
+#### Choosing the average
+
+```python
+from weightwatcher.model_average import model_average
+
+# Use the Slope-MP estimator from the joint MLP study.
+details = watcher.analyze(
+    attention_blocks=True, pl_package="sharp_mp",
+    model_average="auto", enable_stats=False,
+)
+summary = watcher.get_summary(details)
+print(summary["alpha"], summary["alpha_count"])
+
+# Both paths reuse the existing DataFrame. No model or refitting is needed.
+print(model_average(details, method="effective_rank"))
+print(watcher.get_summary(details, model_average="legacy")["alpha"])
+```
+
+- `"auto"` selects `"effective_rank"` for block analyses and `"legacy"` for
+  ordinary analyses. The DataFrame records the choice in
+  `details.attrs["model_average"]`. After CSV export, pass the method explicitly
+  to override the default inferred from the block columns.
+- `"effective_rank"` computes $\sum_i r_i\alpha_i / \sum_i r_i$ over eligible
+  rows. Here $r_i=\exp(-\sum_j p_{ij}\log p_{ij})$ and $p_{ij}$ is the share
+  of total spectral energy in mode $j$. Each head has its own rank weight.
+  All eligible rows are pooled directly, with no separate mean by role or
+  depth. The weight uses the complete spectrum. This is an experimental
+  summary whose predictive value must be tested separately.
+- A fit needs a finite positive exponent, a positive finite rank and a
+  successful fit status. Slope-MP also requires convergence, an interior
+  estimate, finite tail KS and at least two consecutive leading tail modes.
+  The tail cutoff is an eligibility rule. No extra confidence multiplier
+  is applied. Each estimator has its own mask and `alpha_count`. No eligible
+  fits gives a NaN exponent and count zero. For a prefixed fit use, for
+  example, `model_average(details, prefix="slp_mp_")`.
+- `"legacy"` restores the arithmetic mean over successful native rows.
+  `include_synthetic=True` in `get_summary()` retains the old all-row diagnostic
+  mean. Shared diagnostics such as stable rank retain their historical
+  means. The method changes exponent-related averages and leaves individual
+  estimates intact. The estimator itself still defaults to WWFit MLE.
+- `enable_stats=False` retains `energy_effective_rank` for block fits and
+  avoids constructing the dense OV products and MLP square roots unless
+  another requested analysis needs them. For a metadata-only pass, use
+  `describe()` or turn off both fits and statistics.
+
+#### Block regressions
+
+For the offline Pico Large regression, set `WW_PICO_LARGE_125000` to the
+directory containing `config.json` and `model.safetensors` from
+[Pico Large at step 125000](https://huggingface.co/pico-lm/pico-decoder-large/tree/dc35be996509151e2b2a2066a545a54a6e4900cb).
+Run `python -m pytest tests/test_joint_mlp_layers.py -k pico_large`. The test
+validates the checkpoint hash and compares the Slope-MP exponent, tail counts
+and effective rank of block 2 against the archived joint calculation.
 
 Run `WW_RUN_DOWNLOADS=1 python -m pytest tests/test_attention_download.py`
 to check a pinned SmolLM2 checkpoint with two safetensors files (538 MB).

@@ -10,9 +10,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Opt-in [attention blocks](./README.md#attention-blocks) expose OV and QK products by head through `describe()`, `analyze()`, `get_Weights()` and `get_ESD()`. Products support grouped-query sharing, compact spectra, alignment diagnostics and orthogonal rotation controls. `get_summary()` excludes them by default.
+- Opt-in [attention blocks](./README.md#attention-blocks) expose OV and QK products by head through `describe()`, `analyze()`, `get_Weights()` and `get_ESD()`. Products support grouped-query sharing, compact spectra, alignment diagnostics and orthogonal rotation controls.
 - With attention blocks enabled, each block has four projection rows in Q, K, V, O order followed immediately by OV and QK for each query head. Packed projections are exposed separately. Use the new `describe()` IDs for selections, including on indexed shards. Block names and IDs link native and synthetic rows.
 - Added loader, numerical and regression tests, including optional offline replays of the OpenSci pilot and wider VO study.
+- Recognized SwiGLU and GELU blocks emit their individual projections followed by one joint MLP row. Set `mlp_blocks=False` in attention mode to restore the earlier catalog. Regenerate IDs with the same options on each call.
+- `weightwatcher.model_average` provides independently testable DataFrame summaries and scalar exponent averages.
+
+### Changed
+
+- In block mode, `get_summary()` now computes effective-rank-weighted exponent averages over eligible Q, K, OV and joint MLP fits. Pass `model_average="legacy"` to `analyze()` or `get_summary()` for the native-layer arithmetic mean. Ordinary scans keep their existing default.
 
 ## [0.9.5] - Unreleased
 

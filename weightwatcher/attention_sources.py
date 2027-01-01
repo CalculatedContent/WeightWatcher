@@ -386,9 +386,9 @@ def discover(model, num_heads=None, num_kv_heads=None):
             if name in ambiguous:
                 raise ValueError("duplicate projection role")
             heads = num_heads or _heads(sources, ("num_attention_heads", "n_head", "num_heads",
-                                                 "_num_heads", "n_heads"))
+                                                 "_num_heads", "n_heads", "attention_n_heads"))
             kv = num_kv_heads or _heads(sources, ("num_key_value_heads", "num_kv_heads",
-                                                  "n_kv_heads"))
+                                                  "n_kv_heads", "attention_n_kv_heads"))
             block = _block(name, len(blocks), groups[name], heads,
                            heads if kv is None else kv, owners[name], config)
             # The fallback name for a bare root must not shadow a real

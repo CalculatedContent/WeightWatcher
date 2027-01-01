@@ -1,0 +1,47 @@
+name: WeightWatcher 0.9.6 Pico Large regression
+on:
+  push:
+    branches: ['ci/pico-0.9.6-3467539']
+permissions:
+  contents: read
+jobs:
+  pico:
+    if: github.event.repository.visibility == 'public' && github.repository == 'CalculatedContent/WeightWatcher'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CUDA_VISIBLE_DEVICES: ""
+      OMP_NUM_THREADS: "2"
+      OPENBLAS_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      MPLBACKEND: Agg
+      PIP_NO_CACHE_DIR: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 3467539266e927bce507e3ae9bb80d41cb5e2b81
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.6.0
+          python -m pip install "pytest>=9,<10" numpy==2.3.5 scipy==1.17.0 pandas==2.2.3 scikit-learn==1.8.0 powerlaw==1.5 -e .
+      - name: Read only the pinned config and weights into temporary storage
+        run: |
+          mkdir -p "$RUNNER_TEMP/pico"
+          for name in config.json model.safetensors; do
+            curl -fsSL --retry 3 --max-time 540 --proto '=https' --proto-redir '=https' \
+              "https://huggingface.co/pico-lm/pico-decoder-large/resolve/dc35be996509151e2b2a2066a545a54a6e4900cb/$name" \
+              -o "$RUNNER_TEMP/pico/$name"
+          done
+      - name: Check the checkpoint digest, joint Slope-MP fit, rank and tail counts
+        run: |
+          export WW_PICO_LARGE_125000="$RUNNER_TEMP/pico"
+          python -m pytest -v -ra --tb=short tests/test_joint_mlp_layers.py::test_pico_large_joint_reference --junitxml="$RUNNER_TEMP/pico.xml"
+          python - <<'PY'
+          import os, xml.etree.ElementTree as ET
+          cases = ET.parse(os.path.join(os.environ["RUNNER_TEMP"], "pico.xml")).findall(".//testcase")
+          assert len(cases) == 1 and all(cases[0].find(k) is None for k in ("skipped", "error", "failure"))
+          PY
